@@ -39,9 +39,16 @@ use smithay_client_toolkit::{
 };
 use tiny_skia::Pixmap;
 use wayland_client::{
-    Connection, QueueHandle,
+    Connection, Dispatch, QueueHandle, delegate_noop,
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch},
+};
+use wayland_protocols::wp::{
+    fractional_scale::v1::client::{
+        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+    },
+    viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
 
 use crate::{
@@ -80,6 +87,13 @@ pub fn run(style: ClockStyle) -> Result<()> {
         "compositor does not support wlr-layer-shell (GNOME/Mutter doesn't; KDE, Sway, Hyprland do)",
     )?;
     let shm = Shm::bind(&globals, &qh).context("wl_shm not available")?;
+    let fractional_scale_mgr: Option<WpFractionalScaleManagerV1> =
+        globals.bind(&qh, 1..=1, ()).ok();
+    let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
+    let (fractional_scale_mgr, viewporter) = match (fractional_scale_mgr, viewporter) {
+        (Some(fs), Some(vp)) => (Some(fs), Some(vp)),
+        _ => (None, None),
+    };
 
     let mut saver = Saver {
         registry_state: RegistryState::new(&globals),
@@ -88,6 +102,8 @@ pub fn run(style: ClockStyle) -> Result<()> {
         compositor,
         layer_shell,
         shm,
+        fractional_scale_mgr,
+        viewporter,
         surfaces: Vec::new(),
         seats: Vec::new(),
         started: Instant::now(),
@@ -121,12 +137,16 @@ fn until_next_second() -> Duration {
 
 struct Surface {
     layer: LayerSurface,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    viewport: Option<WpViewport>,
     pool: Option<SlotPool>,
     pixmap: Option<Pixmap>,
     /// Logical size, as given by the compositor.
     width: u32,
     height: u32,
     scale: i32,
+    /// Preferred fractional scale in 1/120 increments (`120` = 1.0×, `180` = 1.5×).
+    fractional_scale_120: Option<u32>,
     configured: bool,
 }
 
@@ -135,6 +155,37 @@ impl Surface {
         self.pool = None;
         self.pixmap = None;
     }
+
+    fn buffer_size(&self) -> Option<(u32, u32, bool)> {
+        if self.viewport.is_some() {
+            if let Some(scale_120) = self.fractional_scale_120 {
+                let (pw, ph) = scaled_buffer_size(self.width, self.height, scale_120)?;
+                return Some((pw, ph, true));
+            }
+        }
+        let scale = self.scale.max(1) as u32;
+        Some((self.width.checked_mul(scale)?, self.height.checked_mul(scale)?, false))
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        if let Some(fs) = self.fractional_scale.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+    }
+}
+
+/// Convert a logical size and a `wp-fractional-scale-v1` factor (`1/120` units)
+/// to physical buffer pixels using half-up rounding.
+fn scaled_buffer_size(logical_w: u32, logical_h: u32, scale_120: u32) -> Option<(u32, u32)> {
+    let scale = u64::from(scale_120.max(1));
+    let w = (u64::from(logical_w).checked_mul(scale)? + 60) / 120;
+    let h = (u64::from(logical_h).checked_mul(scale)? + 60) / 120;
+    Some((u32::try_from(w.max(1)).ok()?, u32::try_from(h.max(1)).ok()?))
 }
 
 struct SeatDevices {
@@ -166,6 +217,8 @@ struct Saver {
     compositor: CompositorState,
     layer_shell: LayerShell,
     shm: Shm,
+    fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
+    viewporter: Option<WpViewporter>,
 
     surfaces: Vec<Surface>,
     seats: Vec<SeatDevices>,
@@ -260,13 +313,11 @@ fn draw_surface(
     if !s.configured || s.width == 0 || s.height == 0 {
         return;
     }
-    let scale = s.scale.max(1);
-    let scale_u32 = scale as u32;
-    let (Some(pw), Some(ph)) = (s.width.checked_mul(scale_u32), s.height.checked_mul(scale_u32))
-    else {
+    let Some((pw, ph, use_viewport)) = s.buffer_size() else { return };
+    let (Ok(pw_i32), Ok(ph_i32)) = (i32::try_from(pw), i32::try_from(ph)) else {
         return;
     };
-    let (Ok(pw_i32), Ok(ph_i32)) = (i32::try_from(pw), i32::try_from(ph)) else {
+    let (Ok(lw_i32), Ok(lh_i32)) = (i32::try_from(s.width), i32::try_from(s.height)) else {
         return;
     };
     let Some(stride_usize) = (pw as usize).checked_mul(4) else {
@@ -302,7 +353,14 @@ fn draw_surface(
     copy_rgba_to_argb8888(pixmap.data(), canvas);
 
     let surface = s.layer.wl_surface();
-    surface.set_buffer_scale(scale);
+    if use_viewport {
+        if let Some(vp) = &s.viewport {
+            surface.set_buffer_scale(1);
+            vp.set_destination(lw_i32, lh_i32);
+        }
+    } else {
+        surface.set_buffer_scale(s.scale.max(1));
+    }
     surface.damage_buffer(0, 0, pw_i32, ph_i32);
     if buffer.attach_to(surface).is_err() {
         return;
@@ -344,13 +402,26 @@ impl OutputHandler for Saver {
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.commit();
 
+        let (fractional_scale, viewport) = match (&self.fractional_scale_mgr, &self.viewporter) {
+            (Some(mgr), Some(viewporter)) => {
+                let wl = layer.wl_surface();
+                let fs = mgr.get_fractional_scale(wl, qh, wl.clone());
+                let vp = viewporter.get_viewport(wl, qh, ());
+                (Some(fs), Some(vp))
+            }
+            _ => (None, None),
+        };
+
         self.surfaces.push(Surface {
             layer,
+            fractional_scale,
+            viewport,
             pool: None,
             pixmap: None,
             width: 0,
             height: 0,
             scale: 1,
+            fractional_scale_120: None,
             configured: false,
         });
     }
@@ -407,8 +478,10 @@ impl CompositorHandler for Saver {
         if let Some(s) = self.find_surface(surface) {
             if s.scale != new_scale {
                 s.scale = new_scale;
-                s.reset_buffers();
-                changed = true;
+                if s.fractional_scale_120.is_none() {
+                    s.reset_buffers();
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -727,6 +800,38 @@ impl TouchHandler for Saver {
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {}
 }
 
+impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for Saver {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        surface: &wl_surface::WlSurface,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            if scale == 0 {
+                return;
+            }
+            let mut changed = false;
+            if let Some(s) = state.find_surface(surface) {
+                if s.fractional_scale_120 != Some(scale) {
+                    s.fractional_scale_120 = Some(scale);
+                    s.reset_buffers();
+                    changed = true;
+                }
+            }
+            if changed {
+                state.draw_by_surface(surface);
+            }
+        }
+    }
+}
+
+delegate_noop!(Saver: ignore WpFractionalScaleManagerV1);
+delegate_noop!(Saver: ignore WpViewporter);
+delegate_noop!(Saver: ignore WpViewport);
+
 smithay_client_toolkit::delegate_dispatch2!(Saver);
 delegate_registry!(Saver);
 
@@ -758,5 +863,15 @@ mod tests {
         let second = u32::from_ne_bytes(dst[4..8].try_into().unwrap());
         assert_eq!(first, 0xff_0a_14_1e);
         assert_eq!(second, 0x80_01_02_03);
+    }
+
+    #[test]
+    fn scales_logical_dimensions_with_fractional_scale_120() {
+        assert_eq!(scaled_buffer_size(1920, 1080, 120), Some((1920, 1080)));
+        assert_eq!(scaled_buffer_size(1920, 1080, 150), Some((2400, 1350)));
+        assert_eq!(scaled_buffer_size(1920, 1080, 180), Some((2880, 1620)));
+        assert_eq!(scaled_buffer_size(1920, 1080, 210), Some((3360, 1890)));
+        // Half-pixel rounds up (`1366 * 150 / 120 = 1707.5` -> `1708`).
+        assert_eq!(scaled_buffer_size(1366, 768, 150), Some((1708, 960)));
     }
 }

@@ -14,6 +14,10 @@ All notable changes are documented here. The format follows
 - Two new vector clock faces: `analog` (minimal watch dial with 60 ticks, smooth hands,
   sweep second hand or numeric seconds, and center cap) and `flip` (split-flap cards with
   upper/lower flap shading, center hinge line, pins, and optional seconds card).
+- Optional `wp-fractional-scale-v1` + `wp-viewporter` support in `saver.rs` for crisp
+  rendering on fractional display scales (e.g. 125%, 150%, 175%), falling back to integer
+  `wl_surface::set_buffer_scale` on compositors without both protocols.
+- Added `analog` and `flip` screenshots to `docs/screenshots/` and `README.md`.
 - Interactive `waysaver setup` launch at the end of `packaging/install.sh` when running in
   a terminal (`--no-setup` to skip).
 

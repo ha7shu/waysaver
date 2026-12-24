@@ -23,6 +23,12 @@
     <td align="center" width="33%"><img src="docs/screenshots/white-minimal.png" alt="white, minimal"><br><sub><code>white</code> · minimal</sub></td>
   </tr>
 </table>
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/screenshots/violet-analog.png" alt="violet, analog"><br><sub><code>violet</code> · analog</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/amber-flip.png" alt="amber, flip"><br><sub><code>amber</code> · flip</sub></td>
+  </tr>
+</table>
 
 </div>
 
@@ -46,9 +52,9 @@ Wayland has no "run any program as a screensaver" hook like X11's XScreenSaver, 
 - **Four vector clock faces:** `seven-seg` (soft glow, slight slant, pulsing colon), `minimal` (clean large typography), `analog` (minimal watch dial with smooth hands), and `flip` (split-flap cards with center hinge), all with optional seconds bar/digits/hand, date line, and battery status.
 - **No runtime font dependencies:** `JetBrains Mono NL Light` (SIL OFL 1.1) is embedded straight into the binary, with localized weekday/month names (`LC_ALL` / `LC_TIME` / `LANG`).
 - **OLED-friendly:** pure black background, smooth fade-in, brightness & automatic night-time dimming, and slow drift once a minute to help prevent burn-in.
-- **Multi-monitor & multi-seat aware:** opens an overlay on every connected output and handles keyboard, pointer, and touch input across seats.
+- **Multi-monitor, multi-seat & HiDPI aware:** opens an overlay on every connected output, handles keyboard, pointer, and touch input across seats, and uses `wp-fractional-scale-v1` + `wp-viewporter` when available for crisp fractional scaling.
 - **Respects idle inhibitors:** uses `ext-idle-notify-v1`'s standard idle notification so videos and presentations keep it away.
-- **Tiny footprint:** ~2.2 MB stripped release binary with thin LTO.
+- **Tiny footprint:** ~2.6 MB stripped release binary with thin LTO.
 
 ## Compatibility
 
@@ -229,7 +235,7 @@ Locking → "Lock screen automatically after"), or trigger `loginctl lock-sessio
 - [x] Interactive setup wizard (`waysaver setup` / `configure`) with live Kitty PNG & Braille preview
 - [x] More clock faces (`analog`, `flip`)
 - [ ] Verify multi-monitor & fractional scaling on KDE Plasma 6 and other compositors
-- [ ] `wp-fractional-scale` + `wp-viewporter` for crisp rendering at fractional scales
+- [x] `wp-fractional-scale` + `wp-viewporter` for crisp rendering at fractional scales
 - [ ] Packaging: AUR, `.deb`/`.rpm`, crates.io
 
 ## Contributing
