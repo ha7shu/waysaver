@@ -6,6 +6,22 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Optional flat TOML config file (`~/.config/waysaver/config.toml`) with zero new
+  dependencies; CLI flags override config values.
+- Annotated example config (`packaging/config.example.toml`).
+- Installer / uninstaller script (`packaging/install.sh`) supporting release tarballs and
+  source builds, setting up `~/.local/bin/waysaver`, default config, and systemd user unit.
+- Automated GitHub Releases workflow (`.github/workflows/release.yml`) for Linux `x86_64`
+  and `aarch64` tarballs with `SHA256SUMS`.
+
+### Changed
+- Dimmed unlit seven-segment ghost lines (`alpha` 14 → 5), the seconds bar track (28 → 18),
+  and the off-state pulsing colon (70 → 45), and refreshed the README screenshots.
+- Updated `packaging/waysaver.service` to read defaults from `config.toml` instead of
+  hardcoding `--timeout 300`.
+- Marked KDE Plasma 6 (KWin) as tested on real hardware in the README compatibility table.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added

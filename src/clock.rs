@@ -142,6 +142,10 @@ const GRID_UNITS: f32 = 4.0 * DIGIT_W + COLON_W + 4.0 * GAP;
 /// segment thickness). Many thin steps avoid visible banding.
 const GLOW_STEPS: [f32; 6] = [1.25, 1.45, 1.65, 1.85, 2.05, 2.25];
 const GLOW_ALPHA: u8 = 9;
+/// Faint alpha for unlit ("ghost") segments and track lines so they stay subtle on dark displays.
+const GHOST_ALPHA: u8 = 5;
+const BAR_TRACK_ALPHA: u8 = 18;
+const COLON_DIM_ALPHA: u8 = 45;
 /// Horizontal shear of the slanted digits (tan of the angle).
 const SLANT: f32 = 0.10;
 
@@ -253,7 +257,7 @@ pub fn render(pm: &mut Pixmap, now: DateTime<Local>, style: &ClockStyle) {
             let r = bar_h / 2.0;
             let (x0, x1) = (left - t / 2.0 + r, left + grid_w + t / 2.0 - r);
             let stroke = Stroke { width: bar_h, line_cap: LineCap::Round, ..Stroke::default() };
-            stroke_line(pm, (x0, y), (x1, y), &paint_rgba(style.color, 28), &stroke);
+            stroke_line(pm, (x0, y), (x1, y), &paint_rgba(style.color, BAR_TRACK_ALPHA), &stroke);
             if second > 0 {
                 let fill_to = x0 + (x1 - x0) * second as f32 / 60.0;
                 stroke_line(pm, (x0, y), (fill_to, y), &paint_rgba(style.color, 215), &stroke);
@@ -348,7 +352,7 @@ fn draw_digit(
     ];
 
     let mask = digit.map_or(0, |d| SEGMENTS[(d % 10) as usize]);
-    let ghost = paint_rgba(style.color, 14);
+    let ghost = paint_rgba(style.color, GHOST_ALPHA);
     let core = paint_rgba(style.color, 255);
     let stroke_w = |width: f32| Stroke { width, line_cap: LineCap::Round, ..Stroke::default() };
 
@@ -359,9 +363,12 @@ fn draw_digit(
         pb.finish()
     });
 
-    // 1. dim "unlit" segments
-    for path in paths.iter().flatten() {
-        pm.stroke_path(path, &ghost, &stroke_w(t), ts, None);
+    // 1. dim "unlit" segments (skip lit ones so they aren't drawn twice)
+    let core_stroke = stroke_w(t);
+    for (bit, path) in paths.iter().enumerate() {
+        if let (true, Some(path)) = (mask & (1 << bit) == 0, path) {
+            pm.stroke_path(path, &ghost, &core_stroke, ts, None);
+        }
     }
     // 2. glow: a few wide, faint strokes under the lit segments
     if glow {
@@ -376,7 +383,6 @@ fn draw_digit(
         }
     }
     // 3. lit segments
-    let core_stroke = stroke_w(t);
     for (bit, path) in paths.iter().enumerate() {
         if let (true, Some(path)) = (mask & (1 << bit) != 0, path) {
             pm.stroke_path(path, &core, &core_stroke, ts, None);
@@ -395,7 +401,7 @@ fn draw_colon(
     on: bool,
 ) {
     let r = THICKNESS * h * 0.62;
-    let core = paint_rgba(style.color, if on { 255 } else { 70 });
+    let core = paint_rgba(style.color, if on { 255 } else { COLON_DIM_ALPHA });
     let glow_paint = paint_rgba(style.color, GLOW_ALPHA);
     for frac in [0.30_f32, 0.70] {
         let cy = y + h * frac;
