@@ -803,13 +803,17 @@ fn step_face(
     num: usize,
     total: usize,
 ) -> Result<StepResult> {
-    let choices = [ClockFace::SevenSeg, ClockFace::Minimal];
-    let mut cursor = usize::from(state.face == ClockFace::Minimal);
+    let choices = [ClockFace::SevenSeg, ClockFace::Minimal, ClockFace::Analog, ClockFace::Flip];
+    let mut cursor = choices.iter().position(|&f| f == state.face).unwrap_or(0);
     let options = vec![
         SelectOption::new("Seven-segment", "Classic vector digits with optional glow and slant")
             .with_badge(if state.face == ClockFace::SevenSeg { "current" } else { "default" }),
         SelectOption::new("Minimal", "Large clean typography using the embedded font")
             .current_if(state.face == ClockFace::Minimal),
+        SelectOption::new("Analog", "Minimal vector watch dial with smooth hands")
+            .current_if(state.face == ClockFace::Analog),
+        SelectOption::new("Flip", "Mid-century split-flap cards with center hinge")
+            .current_if(state.face == ClockFace::Flip),
     ];
     let meta = ScreenMeta::new(
         num,
@@ -1348,7 +1352,10 @@ fn step_effects(
     if state.face == ClockFace::SevenSeg {
         keys.extend([EffectKey::Glow, EffectKey::Slant]);
     }
-    keys.extend([EffectKey::PulseColon, EffectKey::Fade, EffectKey::Drift, EffectKey::Battery]);
+    if matches!(state.face, ClockFace::SevenSeg | ClockFace::Minimal) {
+        keys.push(EffectKey::PulseColon);
+    }
+    keys.extend([EffectKey::Fade, EffectKey::Drift, EffectKey::Battery]);
 
     let battery_hint = match &ctx.detected_battery {
         Some(label) => format!("Detected battery: {label}"),
@@ -1929,10 +1936,7 @@ fn render_preview_box(
         sample_datetime(SAMPLE_HOUR, SAMPLE_MIN, sec)
     };
 
-    let face_name = match state.face {
-        ClockFace::SevenSeg => "seven-seg",
-        ClockFace::Minimal => "minimal",
-    };
+    let face_name = state.face.as_str();
     let dim_note = match (meta.preview_night, state.night_dim) {
         (true, Some(nd)) => format!("night dim {:.0}%", nd * 100.0),
         _ => format!("{:.0}%", state.brightness * 100.0),
@@ -2330,10 +2334,7 @@ fn parse_custom_timeout(s: &str) -> std::result::Result<u64, String> {
 }
 
 fn build_summary_lines(state: &WizardState, config_path: &Path) -> Vec<String> {
-    let face = match state.face {
-        ClockFace::SevenSeg => "seven-seg",
-        ClockFace::Minimal => "minimal",
-    };
+    let face = state.face.as_str();
     let secs = match state.seconds {
         SecondsStyle::Bar => "bar",
         SecondsStyle::Digits => "digits",
@@ -2354,7 +2355,7 @@ fn build_summary_lines(state: &WizardState, config_path: &Path) -> Vec<String> {
             extras.push("slant");
         }
     }
-    if state.pulse_colon {
+    if matches!(state.face, ClockFace::SevenSeg | ClockFace::Minimal) && state.pulse_colon {
         extras.push("pulse");
     }
     if state.fade {

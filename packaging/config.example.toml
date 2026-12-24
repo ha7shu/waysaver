@@ -6,7 +6,7 @@
 # Seconds of inactivity before `waysaver daemon` starts the screensaver.
 timeout = 300
 
-# Clock face: "seven-seg" or "minimal".
+# Clock face: "seven-seg", "minimal", "analog", or "flip".
 face = "seven-seg"
 
 # Colour of digits and text:

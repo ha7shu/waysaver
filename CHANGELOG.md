@@ -6,6 +6,23 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Interactive setup wizard (`waysaver setup`, alias `configure`) with zero new
+  dependencies, live preview (inline Kitty PNG graphics on Konsole/Kitty/Ghostty/WezTerm,
+  2×4 Unicode Braille fallback elsewhere), preview caching, config backup (`.bak`),
+  full-screen `waysaver show` preview option, and optional `systemd` user service setup.
+- Two new vector clock faces: `analog` (minimal watch dial with 60 ticks, smooth hands,
+  sweep second hand or numeric seconds, and center cap) and `flip` (split-flap cards with
+  upper/lower flap shading, center hinge line, pins, and optional seconds card).
+- Interactive `waysaver setup` launch at the end of `packaging/install.sh` when running in
+  a terminal (`--no-setup` to skip).
+
+### Changed
+- Avoided per-frame battery string cloning and bit-shift RGBA→ARGB8888 conversion in
+  `saver.rs` on little-endian systems.
+- Updated `setup.rs` to filter colon/glow/slant effect toggles to matching clock faces and
+  cleaned up repeated wizard boilerplate.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

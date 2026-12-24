@@ -3,9 +3,13 @@
 //! Everything here is pure drawing into a [`tiny_skia::Pixmap`]: it knows nothing
 //! about Wayland, which keeps it easy to test (see the `preview` subcommand).
 //!
-//! Supports two faces:
+//! Supports four faces:
 //!   * `seven-seg` – vector seven-segment digits with glow, slant, and pulsing colon
 //!   * `minimal`   – large clean typography using the embedded font
+//!   * `analog`    – minimal vector watch dial with cardinal ticks and smooth hands
+//!   * `flip`      – mid-century split-flap cards with subtle hinge shading
+
+use std::f32::consts::{FRAC_PI_2, TAU};
 
 use chrono::{
     DateTime, Local, NaiveDateTime, Timelike,
@@ -30,6 +34,22 @@ pub enum ClockFace {
     SevenSeg,
     /// Large clean text clock in the embedded font.
     Minimal,
+    /// Minimal vector analog watch dial.
+    Analog,
+    /// Split-flap card clock.
+    Flip,
+}
+
+impl ClockFace {
+    /// Canonical kebab-case name used in CLI, config files, and UI labels.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SevenSeg => "seven-seg",
+            Self::Minimal => "minimal",
+            Self::Analog => "analog",
+            Self::Flip => "flip",
+        }
+    }
 }
 
 /// How to show seconds.
@@ -74,7 +94,7 @@ impl NightHours {
 /// User-facing look & feel options.
 #[derive(Clone, Debug)]
 pub struct ClockStyle {
-    /// Clock face (`seven-seg` or `minimal`).
+    /// Clock face (`seven-seg`, `minimal`, `analog`, or `flip`).
     pub face: ClockFace,
     /// Colour of lit segments and text, as RGB.
     pub color: [u8; 3],
@@ -337,6 +357,8 @@ pub fn render_frame(
     match style.face {
         ClockFace::SevenSeg => render_seven_seg(pm, &frame),
         ClockFace::Minimal => render_minimal(pm, &frame),
+        ClockFace::Analog => render_analog(pm, &frame),
+        ClockFace::Flip => render_flip(pm, &frame),
     }
 }
 
@@ -629,6 +651,323 @@ fn render_minimal(pm: &mut Pixmap, f: &FrameData<'_>) {
     f.draw_labels(pm, cx, y, cap, &fm);
 }
 
+fn render_analog(pm: &mut Pixmap, f: &FrameData<'_>) {
+    let style = f.style;
+    let cap = text::cap_ratio(f.face);
+    let diameter = (f.h * 0.62).min(f.w * 0.64);
+    let r = (diameter / 2.0).max(2.0);
+    let outer_w = diameter;
+
+    let fm = f.footer_metrics(r * 0.68, outer_w.max(r * 2.2), cap);
+    let block_h = diameter + fm.extra_h;
+    let (cx, top) = f.anchor(block_h);
+    let cy = top + r;
+
+    // Subtle outer hairline bezel.
+    if let Some(ring) = PathBuilder::from_circle(cx, cy, r) {
+        let stroke = Stroke { width: (r * 0.012).max(1.0), ..Stroke::default() };
+        pm.stroke_path(&ring, &paint_rgba(f.fg, 30), &stroke, Transform::identity(), None);
+    }
+
+    // 60 tick marks: prominent cardinals, medium hours, faint minutes.
+    for i in 0..60u32 {
+        let angle = (i as f32 / 60.0) * TAU - FRAC_PI_2;
+        let (sin, cos) = angle.sin_cos();
+        let (inner_frac, width_frac, alpha) = if i % 15 == 0 {
+            (0.84, 0.024, 235)
+        } else if i % 5 == 0 {
+            (0.89, 0.015, 145)
+        } else {
+            (0.94, 0.007, 42)
+        };
+        let outer = r * 0.96;
+        let inner = r * inner_frac;
+        let stroke = Stroke {
+            width: (r * width_frac).max(1.0),
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        stroke_line(
+            pm,
+            (cx + cos * inner, cy + sin * inner),
+            (cx + cos * outer, cy + sin * outer),
+            &paint_rgba(f.fg, alpha),
+            &stroke,
+        );
+    }
+
+    if style.twelve_hour {
+        let label = if f.now.hour() < 12 { "AM" } else { "PM" };
+        let paint = paint_rgba(f.fg, 140);
+        text::draw(
+            pm,
+            f.face,
+            label,
+            (cx, cy - r * 0.34 + r * 0.045),
+            &TextStyle { size: r * 0.125, tracking: 0.24, anchor: Anchor::Center, paint: &paint },
+        );
+    }
+
+    if style.seconds == SecondsStyle::Digits {
+        let s_str = format!("{:02}", f.second);
+        let paint = paint_rgba(f.fg, 175);
+        text::draw(
+            pm,
+            f.face,
+            &s_str,
+            (cx, cy + r * 0.42 + r * 0.055),
+            &TextStyle { size: r * 0.16, tracking: 0.18, anchor: Anchor::Center, paint: &paint },
+        );
+    }
+
+    // Hour hand (continuous sweep across the hour).
+    let hour_angle = (((f.hour % 12) as f32) + f.minute as f32 / 60.0) / 12.0 * TAU - FRAC_PI_2;
+    draw_hand(pm, (cx, cy), hour_angle, r * 0.50, r * 0.11, (r * 0.050).max(1.5), f.fg, 240);
+
+    // Minute hand (continuous sweep across the minute).
+    let min_angle = (f.minute as f32 + f.second as f32 / 60.0) / 60.0 * TAU - FRAC_PI_2;
+    draw_hand(pm, (cx, cy), min_angle, r * 0.74, r * 0.13, (r * 0.032).max(1.2), f.fg, 250);
+
+    // Thin sweep second hand when seconds = Bar.
+    if style.seconds == SecondsStyle::Bar {
+        let sec_angle = (f.second as f32 / 60.0) * TAU - FRAC_PI_2;
+        draw_hand(pm, (cx, cy), sec_angle, r * 0.82, r * 0.22, (r * 0.014).max(1.0), f.fg, 215);
+    }
+
+    // Mechanical-style center pivot cap.
+    if let Some(cap_path) = PathBuilder::from_circle(cx, cy, (r * 0.048).max(1.5)) {
+        pm.fill_path(
+            &cap_path,
+            &paint_rgba(f.fg, 255),
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    let bg = style.background;
+    if let Some(pin) = PathBuilder::from_circle(cx, cy, (r * 0.018).max(0.8)) {
+        pm.fill_path(&pin, &paint_rgba(bg, 255), FillRule::Winding, Transform::identity(), None);
+    }
+
+    f.draw_labels(pm, cx, top + diameter, cap, &fm);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hand(
+    pm: &mut Pixmap,
+    center: (f32, f32),
+    angle: f32,
+    length: f32,
+    tail: f32,
+    width: f32,
+    fg: [u8; 3],
+    alpha: u8,
+) {
+    let (sin, cos) = angle.sin_cos();
+    let start = (center.0 - cos * tail, center.1 - sin * tail);
+    let end = (center.0 + cos * length, center.1 + sin * length);
+    let stroke = Stroke { width, line_cap: LineCap::Round, ..Stroke::default() };
+    stroke_line(pm, start, end, &paint_rgba(fg, alpha), &stroke);
+}
+
+fn render_flip(pm: &mut Pixmap, f: &FrameData<'_>) {
+    let style = f.style;
+    let cap = text::cap_ratio(f.face);
+    let card_ratio = 0.88;
+    let gap_ratio = 0.12;
+    let ch = (f.h * 0.44).min(f.w * 0.80 / (2.0 * card_ratio + gap_ratio));
+    let cw = ch * card_ratio;
+    let card_gap = ch * gap_ratio;
+    let outer_w = 2.0 * cw + card_gap;
+
+    let fm = f.footer_metrics(ch * 0.72, outer_w, cap);
+    let bar_h = (ch * 0.016).max(2.0);
+    let sec_h = ch * 0.34;
+    let sec_w = sec_h * 1.18;
+    let gap_clock = ch * 0.16;
+
+    let mut block_h = ch + fm.extra_h;
+    match style.seconds {
+        SecondsStyle::Bar => block_h += gap_clock + bar_h,
+        SecondsStyle::Digits => block_h += gap_clock + sec_h,
+        SecondsStyle::Off => {}
+    }
+
+    let (cx, top) = f.anchor(block_h);
+    let left = cx - outer_w / 2.0;
+
+    let h_str = if style.twelve_hour { format!("{}", f.hour) } else { format!("{:02}", f.hour) };
+    let m_str = format!("{:02}", f.minute);
+    let ampm = style.twelve_hour.then(|| if f.now.hour() < 12 { "AM" } else { "PM" });
+
+    draw_flip_card(pm, (left, top), (cw, ch), &h_str, f.fg, style.background, f.face, cap, ampm);
+    draw_flip_card(
+        pm,
+        (left + cw + card_gap, top),
+        (cw, ch),
+        &m_str,
+        f.fg,
+        style.background,
+        f.face,
+        cap,
+        None,
+    );
+
+    let mut y = top + ch;
+    match style.seconds {
+        SecondsStyle::Bar => {
+            y += gap_clock;
+            draw_seconds_bar(pm, left, left + outer_w, y, bar_h, f.fg, f.second);
+            y += bar_h;
+        }
+        SecondsStyle::Digits => {
+            y += gap_clock;
+            let s_str = format!("{:02}", f.second);
+            draw_flip_card(
+                pm,
+                (cx - sec_w / 2.0, y),
+                (sec_w, sec_h),
+                &s_str,
+                f.fg,
+                style.background,
+                f.face,
+                cap,
+                None,
+            );
+            y += sec_h;
+        }
+        SecondsStyle::Off => {}
+    }
+
+    f.draw_labels(pm, cx, y, cap, &fm);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flip_card(
+    pm: &mut Pixmap,
+    origin: (f32, f32),
+    size: (f32, f32),
+    label: &str,
+    fg: [u8; 3],
+    bg: [u8; 3],
+    face: &Face<'static>,
+    cap: f32,
+    corner_badge: Option<&str>,
+) {
+    let (x, y) = origin;
+    let (w, h) = size;
+    let radius = (h * 0.085).min(w * 0.14);
+    let mid_y = y + h / 2.0;
+
+    // Upper flap sits slightly brighter than the lower flap for physical depth on OLED black.
+    let top_fill = effective_color(fg, bg, 0.085);
+    let bot_fill = effective_color(fg, bg, 0.052);
+    if let Some(card) = rounded_rect_path(x, y, w, h, radius) {
+        pm.fill_path(
+            &card,
+            &paint_rgba(top_fill, 255),
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+        if let Some(bot_clip) = rounded_rect_path(x, mid_y, w, h / 2.0, radius) {
+            pm.fill_path(
+                &bot_clip,
+                &paint_rgba(bot_fill, 255),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        // Fill square top seam of lower half so the rounded corners only appear at bottom.
+        let mut seam_pb = PathBuilder::new();
+        seam_pb.move_to(x, mid_y);
+        seam_pb.line_to(x + w, mid_y);
+        seam_pb.line_to(x + w, (mid_y + radius).min(y + h));
+        seam_pb.line_to(x, (mid_y + radius).min(y + h));
+        seam_pb.close();
+        if let Some(seam) = seam_pb.finish() {
+            pm.fill_path(
+                &seam,
+                &paint_rgba(bot_fill, 255),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        let border = Stroke { width: (h * 0.008).max(1.0), ..Stroke::default() };
+        pm.stroke_path(&card, &paint_rgba(fg, 30), &border, Transform::identity(), None);
+    }
+
+    if let Some(badge) = corner_badge {
+        let paint = paint_rgba(fg, 165);
+        text::draw(
+            pm,
+            face,
+            badge,
+            (x + w * 0.17, y + h * 0.145),
+            &TextStyle { size: h * 0.09, tracking: 0.16, anchor: Anchor::Center, paint: &paint },
+        );
+    }
+
+    let tracking = 0.02;
+    // Measure against two digits so single-digit 12-hour hours match the minute card's cap height.
+    let ref_w = text::measure(face, "00", 1.0, tracking).max(0.001);
+    let unit_w = text::measure(face, label, 1.0, tracking).max(ref_w);
+    let font_size = (h * 0.72).min(w * 0.84 / unit_w);
+    let baseline = mid_y + (font_size * cap) / 2.0;
+    let digit_paint = paint_rgba(fg, 245);
+    text::draw(
+        pm,
+        face,
+        label,
+        (x + w / 2.0, baseline),
+        &TextStyle { size: font_size, tracking, anchor: Anchor::Center, paint: &digit_paint },
+    );
+
+    // Split-flap center hinge line cutting cleanly across the card and digits.
+    let split_h = (h * 0.024).max(2.0);
+    let split_stroke = Stroke { width: split_h, ..Stroke::default() };
+    stroke_line(pm, (x, mid_y), (x + w, mid_y), &paint_rgba(bg, 255), &split_stroke);
+
+    // Tiny left/right hinge pins.
+    let pin_w = (w * 0.026).max(2.0);
+    let pin_h = (h * 0.075).max(3.0);
+    let pin_stroke = Stroke { width: pin_w, line_cap: LineCap::Round, ..Stroke::default() };
+    let pin_paint = paint_rgba(fg, 36);
+    stroke_line(
+        pm,
+        (x + pin_w, mid_y - pin_h / 2.0),
+        (x + pin_w, mid_y + pin_h / 2.0),
+        &pin_paint,
+        &pin_stroke,
+    );
+    stroke_line(
+        pm,
+        (x + w - pin_w, mid_y - pin_h / 2.0),
+        (x + w - pin_w, mid_y + pin_h / 2.0),
+        &pin_paint,
+        &pin_stroke,
+    );
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let r = r.max(0.0).min(w / 2.0).min(h / 2.0);
+    let k = 0.552_284_8 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
 /// Shear about the horizontal line `y = yc`: tops lean right, bottoms lean left.
 fn skew_transform(skew: f32, yc: f32) -> Transform {
     Transform::from_row(1.0, 0.0, -skew, 1.0, skew * yc, 0.0)
@@ -829,7 +1168,7 @@ mod tests {
     #[test]
     fn renders_every_option_combination_on_odd_sizes() {
         let now = Local::now();
-        for face in [ClockFace::SevenSeg, ClockFace::Minimal] {
+        for face in [ClockFace::SevenSeg, ClockFace::Minimal, ClockFace::Analog, ClockFace::Flip] {
             for (w, h) in [(1, 1), (10, 10), (300, 2000), (1280, 720)] {
                 for seconds in [SecondsStyle::Bar, SecondsStyle::Digits, SecondsStyle::Off] {
                     for twelve_hour in [false, true] {
@@ -849,5 +1188,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn analog_and_flip_render_distinct_non_blank_frames() {
+        let when = parse_local_datetime("2026-12-24 21:47:42").unwrap();
+        let mut analog = Pixmap::new(640, 360).unwrap();
+        let mut flip = Pixmap::new(640, 360).unwrap();
+        let mut blank = Pixmap::new(640, 360).unwrap();
+        blank.fill(Color::from_rgba8(0, 0, 0, 255));
+
+        render(
+            &mut analog,
+            when,
+            &ClockStyle { face: ClockFace::Analog, drift: false, ..ClockStyle::default() },
+        );
+        render(
+            &mut flip,
+            when,
+            &ClockStyle { face: ClockFace::Flip, drift: false, ..ClockStyle::default() },
+        );
+        assert_ne!(analog.data(), blank.data());
+        assert_ne!(flip.data(), blank.data());
+        assert_ne!(analog.data(), flip.data());
     }
 }

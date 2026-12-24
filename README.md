@@ -43,7 +43,7 @@ Wayland has no "run any program as a screensaver" hook like X11's XScreenSaver, 
 
 ## Features
 
-- **Two vector clock faces:** `seven-seg` (soft glow, slight slant, pulsing colon) and `minimal` (clean large typography), both with optional seconds bar/digits, date line, and battery status.
+- **Four vector clock faces:** `seven-seg` (soft glow, slight slant, pulsing colon), `minimal` (clean large typography), `analog` (minimal watch dial with smooth hands), and `flip` (split-flap cards with center hinge), all with optional seconds bar/digits/hand, date line, and battery status.
 - **No runtime font dependencies:** `JetBrains Mono NL Light` (SIL OFL 1.1) is embedded straight into the binary, with localized weekday/month names (`LC_ALL` / `LC_TIME` / `LANG`).
 - **OLED-friendly:** pure black background, smooth fade-in, brightness & automatic night-time dimming, and slow drift once a minute to help prevent burn-in.
 - **Multi-monitor & multi-seat aware:** opens an overlay on every connected output and handles keyboard, pointer, and touch input across seats.
@@ -132,7 +132,7 @@ See [packaging/config.example.toml](packaging/config.example.toml) for every opt
 
 ```toml
 timeout = 300
-face = "seven-seg"  # or "minimal"
+face = "seven-seg"  # or "minimal", "analog", "flip"
 color = "amber"
 background = "#000000"
 brightness = 1.0
@@ -165,7 +165,7 @@ waysaver preview --at '2026-12-24 21:47:18' --out clock.png
 
 | Option | Default | Description |
 |---|---|---|
-| `--face <F>` | `seven-seg` | `seven-seg` or `minimal` |
+| `--face <F>` | `seven-seg` | `seven-seg`, `minimal`, `analog`, or `flip` |
 | `--color <C>` | `amber` | `amber`, `green`, `ice`, `rose`, `violet`, `white`, or `#rrggbb` |
 | `--background <C>` | `#000000` | Background colour (black is best for OLED) |
 | `--brightness <N>` | `1.0` | Overall brightness multiplier (`0.05`–`1.0`) |
@@ -226,8 +226,9 @@ Locking → "Lock screen automatically after"), or trigger `loginctl lock-sessio
 - [x] Minimal text clock face (`--face minimal`)
 - [x] Smooth fade-in and brightness / night-time dimming
 - [x] Optional laptop battery line (`--show-battery`)
+- [x] Interactive setup wizard (`waysaver setup` / `configure`) with live Kitty PNG & Braille preview
+- [x] More clock faces (`analog`, `flip`)
 - [ ] Verify multi-monitor & fractional scaling on KDE Plasma 6 and other compositors
-- [ ] More clock faces (analog, flip)
 - [ ] `wp-fractional-scale` + `wp-viewporter` for crisp rendering at fractional scales
 - [ ] Packaging: AUR, `.deb`/`.rpm`, crates.io
 

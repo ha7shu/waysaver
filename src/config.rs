@@ -69,10 +69,7 @@ impl Config {
     /// Render this configuration as a commented flat TOML file compatible with [`parse`].
     pub fn to_toml(&self) -> String {
         let timeout = self.timeout.unwrap_or(300);
-        let face = match self.face.unwrap_or(ClockFace::SevenSeg) {
-            ClockFace::SevenSeg => "seven-seg",
-            ClockFace::Minimal => "minimal",
-        };
+        let face = self.face.unwrap_or(ClockFace::SevenSeg).as_str();
         let color = clock::format_color(self.color.unwrap_or([0xff, 0xb0, 0x00]));
         let background = clock::format_hex(self.background.unwrap_or([0, 0, 0]));
         let brightness = format_brightness(self.brightness.unwrap_or(1.0));
@@ -105,7 +102,7 @@ impl Config {
 # Seconds of inactivity before `waysaver daemon` starts the screensaver.
 timeout = {timeout}
 
-# Clock face: \"seven-seg\" or \"minimal\".
+# Clock face: \"seven-seg\", \"minimal\", \"analog\", or \"flip\".
 face = \"{face}\"
 
 # Colour of digits and text:
@@ -324,7 +321,9 @@ fn parse_face(val: &str) -> Result<ClockFace, String> {
     match val.trim().to_ascii_lowercase().as_str() {
         "seven-seg" | "seven_seg" => Ok(ClockFace::SevenSeg),
         "minimal" => Ok(ClockFace::Minimal),
-        _ => Err(format!("expected 'seven-seg' or 'minimal', got '{val}'")),
+        "analog" => Ok(ClockFace::Analog),
+        "flip" => Ok(ClockFace::Flip),
+        _ => Err(format!("expected 'seven-seg', 'minimal', 'analog', or 'flip', got '{val}'")),
     }
 }
 
@@ -491,6 +490,11 @@ mod tests {
         assert_eq!(default_round_trip.night_dim, None);
         assert_eq!(default_round_trip.color, Some([0xff, 0xb0, 0x00]));
         assert_eq!(default_round_trip.timeout, Some(300));
+
+        for face in [ClockFace::SevenSeg, ClockFace::Minimal, ClockFace::Analog, ClockFace::Flip] {
+            let round = parse(&Config { face: Some(face), ..Config::default() }.to_toml()).unwrap();
+            assert_eq!(round.face, Some(face));
+        }
     }
 
     #[test]
