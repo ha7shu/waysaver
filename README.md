@@ -44,7 +44,7 @@ Wayland has no "run any program as a screensaver" hook like X11's XScreenSaver, 
 | `waysaver setup` | none | Interactive configuration wizard (alias: `configure`) with live terminal clock preview, backup & write `config.toml`, and optional `systemd` setup. |
 | `waysaver preview` | none | Renders a single frame to PNG without a compositor — handy for tweaking the look. |
 
-> **Status: early / v0.3.** `waysaver` is a screensaver, **not a screen locker**. It does
+> **Status: early / v0.4.** `waysaver` is a screensaver, **not a screen locker**. It does
 > not replace your desktop's lock screen. See [Locking](#locking).
 
 ## Features
