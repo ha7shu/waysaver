@@ -18,7 +18,7 @@ body:
     id: environment
     attributes:
       label: Distro & waysaver version / commit
-      placeholder: e.g. Arch Linux, waysaver 0.1.0 (or git commit hash)
+      placeholder: e.g. Arch Linux, waysaver 0.2.0 (or git commit hash)
     validations:
       required: true
   - type: input

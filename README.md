@@ -37,7 +37,7 @@ Wayland has no "run any program as a screensaver" hook like X11's XScreenSaver, 
 | `waysaver daemon` | `ext-idle-notify-v1` | Waits for the compositor to report idle, then launches `show`; stops it on resume. Respects idle inhibitors (video players, presentations). |
 | `waysaver preview` | none | Renders a single frame to PNG without a compositor — handy for tweaking the look. |
 
-> **Status: early / v0.1.** `waysaver` is a screensaver, **not a screen locker**. It does
+> **Status: early / v0.2.** `waysaver` is a screensaver, **not a screen locker**. It does
 > not replace your desktop's lock screen. See [Locking](#locking).
 
 ## Features

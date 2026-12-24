@@ -6,6 +6,8 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
 ### Added
 - Optional flat TOML config file (`~/.config/waysaver/config.toml`) with zero new
   dependencies; CLI flags override config values.
@@ -42,5 +44,6 @@ All notable changes are documented here. The format follows
 - `systemd` user unit (`packaging/waysaver.service`), GitHub Actions CI workflow, and
   compatibility report issue template.
 
-[Unreleased]: https://github.com/ha7shu/waysaver/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ha7shu/waysaver/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/ha7shu/waysaver/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ha7shu/waysaver/releases/tag/v0.1.0
