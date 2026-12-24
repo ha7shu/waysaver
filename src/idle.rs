@@ -9,7 +9,8 @@
 //! keep the screensaver from appearing.
 
 use std::{
-    path::PathBuf,
+    io,
+    path::{Path, PathBuf},
     process::{Child, Command},
     time::Duration,
 };
@@ -73,7 +74,7 @@ impl Daemon {
             }
             self.child = None;
         }
-        match Command::new(&self.exe).arg("show").args(&self.show_args).spawn() {
+        match spawn_saver(&self.exe, &self.show_args) {
             Ok(child) => self.child = Some(child),
             Err(e) => eprintln!("waysaver: failed to start saver: {e}"),
         }
@@ -81,10 +82,41 @@ impl Daemon {
 
     fn stop_saver(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill(); // ok if it already exited
-            let _ = child.wait(); // reap, avoid a zombie
+            // Only signal if still running; `try_wait` reaps already-exited children.
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill(); // ok if it exited between try_wait and kill
+                let _ = child.wait(); // reap, avoid a zombie
+            }
         }
     }
+}
+
+fn spawn_saver(exe: &Path, show_args: &[String]) -> io::Result<Child> {
+    match Command::new(exe).arg("show").args(show_args).spawn() {
+        Ok(child) => Ok(child),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            for fallback in fallback_exe_candidates(exe) {
+                if let Ok(child) = Command::new(&fallback).arg("show").args(show_args).spawn() {
+                    return Ok(child);
+                }
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// If the daemon's original executable path was replaced or moved while running,
+/// try the path without Linux's `" (deleted)"` suffix, then `waysaver` on `PATH`.
+fn fallback_exe_candidates(exe: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(s) = exe.to_str() {
+        if let Some(stripped) = s.strip_suffix(" (deleted)") {
+            out.push(PathBuf::from(stripped));
+        }
+    }
+    out.push(PathBuf::from("waysaver"));
+    out
 }
 
 impl Drop for Daemon {
@@ -125,3 +157,19 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Daemon {
 
 delegate_noop!(Daemon: ignore wl_seat::WlSeat);
 delegate_noop!(Daemon: ignore ExtIdleNotifierV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_candidates_strip_deleted_suffix() {
+        let p = Path::new("/usr/local/bin/waysaver (deleted)");
+        assert_eq!(
+            fallback_exe_candidates(p),
+            vec![PathBuf::from("/usr/local/bin/waysaver"), PathBuf::from("waysaver")]
+        );
+        let normal = Path::new("/usr/local/bin/waysaver");
+        assert_eq!(fallback_exe_candidates(normal), vec![PathBuf::from("waysaver")]);
+    }
+}

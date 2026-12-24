@@ -6,6 +6,12 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Ignore tiny pointer jitter (`< 10 px` from entry/grace anchor) so desk vibrations or
+  optical mouse drift don't accidentally dismiss `waysaver show`.
+- Check `child.try_wait()` before sending `kill()` in `idle.rs` and fall back to the
+  un-deleted executable path / `PATH` if the binary is replaced while the daemon runs.
+
 ### Changed
 - Replaced bundled `Poppins Light` with `JetBrains Mono NL Light` (SIL OFL 1.1) for a
   crisper instrument-style date line and AM/PM label; refreshed README screenshots.

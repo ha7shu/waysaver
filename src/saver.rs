@@ -50,6 +50,10 @@ use crate::clock::{self, ClockStyle};
 /// surface (or the key release that launched us) doesn't close it immediately.
 const INPUT_GRACE: Duration = Duration::from_millis(600);
 
+/// Ignore tiny pointer movement (logical pixels) so desk vibrations or optical
+/// sensor jitter don't dismiss the screensaver.
+const POINTER_MOVE_THRESHOLD: f64 = 10.0;
+
 /// Run the screensaver until the user interacts with it.
 pub fn run(style: ClockStyle) -> Result<()> {
     let conn = Connection::connect_to_env().context(
@@ -125,6 +129,7 @@ struct SeatDevices {
     seat: wl_seat::WlSeat,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    pointer_origin: Option<(f64, f64)>,
     touch: Option<wl_touch::WlTouch>,
 }
 
@@ -195,6 +200,7 @@ impl Saver {
             seat: seat.clone(),
             keyboard: None,
             pointer: None,
+            pointer_origin: None,
             touch: None,
         });
         self.seats.last_mut().expect("just pushed")
@@ -443,6 +449,7 @@ impl SeatHandler for Saver {
                 }
             }
             Capability::Pointer => {
+                devices.pointer_origin = None;
                 if let Some(p) = devices.pointer.take() {
                     p.release();
                 }
@@ -540,15 +547,58 @@ impl PointerHandler for Saver {
     ) {
         for event in events {
             match event.kind {
-                // Hide the cursor while the screensaver is up.
-                PointerEventKind::Enter { serial } => pointer.set_cursor(serial, None, 0, 0),
-                PointerEventKind::Motion { .. }
-                | PointerEventKind::Press { .. }
-                | PointerEventKind::Axis { .. } => self.quit_on_input(),
-                PointerEventKind::Leave { .. } | PointerEventKind::Release { .. } => {}
+                // Hide the cursor while the screensaver is up and anchor motion here.
+                PointerEventKind::Enter { serial } => {
+                    pointer.set_cursor(serial, None, 0, 0);
+                    if let Some(s) =
+                        self.seats.iter_mut().find(|s| s.pointer.as_ref() == Some(pointer))
+                    {
+                        s.pointer_origin = Some(event.position);
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    if let Some(s) =
+                        self.seats.iter_mut().find(|s| s.pointer.as_ref() == Some(pointer))
+                    {
+                        s.pointer_origin = None;
+                    }
+                }
+                PointerEventKind::Motion { .. } => {
+                    let armed = self.input_armed();
+                    let moved = if let Some(s) =
+                        self.seats.iter_mut().find(|s| s.pointer.as_ref() == Some(pointer))
+                    {
+                        match s.pointer_origin {
+                            Some(origin) if armed => exceeded_pointer_threshold(
+                                origin,
+                                event.position,
+                                POINTER_MOVE_THRESHOLD,
+                            ),
+                            _ => {
+                                s.pointer_origin = Some(event.position);
+                                false
+                            }
+                        }
+                    } else {
+                        armed
+                    };
+                    if moved {
+                        self.quit_on_input();
+                    }
+                }
+                PointerEventKind::Press { .. } | PointerEventKind::Axis { .. } => {
+                    self.quit_on_input();
+                }
+                PointerEventKind::Release { .. } => {}
             }
         }
     }
+}
+
+fn exceeded_pointer_threshold(origin: (f64, f64), pos: (f64, f64), threshold: f64) -> bool {
+    let dx = pos.0 - origin.0;
+    let dy = pos.1 - origin.1;
+    dx * dx + dy * dy >= threshold * threshold
 }
 
 impl TouchHandler for Saver {
@@ -620,4 +670,17 @@ impl ProvidesRegistryState for Saver {
         &mut self.registry_state
     }
     registry_handlers![OutputState, SeatState];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_deadzone_ignores_jitter_and_catches_real_moves() {
+        assert!(!exceeded_pointer_threshold((100.0, 100.0), (103.0, 104.0), 10.0));
+        assert!(!exceeded_pointer_threshold((100.0, 100.0), (109.9, 100.0), 10.0));
+        assert!(exceeded_pointer_threshold((100.0, 100.0), (110.0, 100.0), 10.0));
+        assert!(exceeded_pointer_threshold((100.0, 100.0), (106.0, 108.0), 10.0));
+    }
 }
