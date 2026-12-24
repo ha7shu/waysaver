@@ -2,8 +2,9 @@
 //!
 //! Zero external crates and zero `unsafe`: uses `stty` for raw single-key input
 //! (always restored via [`Drop`]), ANSI escape sequences with automatic color
-//! capability fallback, and `tiny-skia` half-block rendering powered directly
-//! by [`clock::render_frame`] so every choice updates a live preview in place.
+//! fallback, and a cached live preview powered directly by [`clock::render_frame`]
+//! using either the inline Kitty graphics protocol (native PNG in Konsole,
+//! Kitty, Ghostty, WezTerm) or 2×4 Unicode Braille dots everywhere else.
 
 use std::{
     env,
@@ -32,6 +33,9 @@ const SAMPLE_MIN: u32 = 47;
 const SAMPLE_SEC_EVEN: u32 = 42;
 const SAMPLE_SEC_ODD: u32 = 43;
 const SAMPLE_BATTERY_LABEL: &str = "82% · CHARGING";
+const KITTY_IMAGE_ID: u32 = 1;
+const KITTY_CHUNK_LEN: usize = 4096;
+const KITTY_DELETE_SEQ: &str = "\x1b_Ga=d,d=I,i=1,q=2\x1b\\";
 
 /// Options passed from the `waysaver setup` CLI subcommand.
 pub struct SetupOptions {
@@ -40,7 +44,6 @@ pub struct SetupOptions {
     pub allow_preview: bool,
 }
 
-/// Complete resolved settings edited inside the wizard.
 #[derive(Clone, Debug, PartialEq)]
 struct WizardState {
     timeout: u64,
@@ -163,9 +166,7 @@ fn active_steps(state: &WizardState) -> Vec<Step> {
     if state.night_dim.is_some() {
         steps.push(Step::NightHours);
     }
-    steps.push(Step::Effects);
-    steps.push(Step::Timeout);
-    steps.push(Step::Review);
+    steps.extend([Step::Effects, Step::Timeout, Step::Review]);
     steps
 }
 
@@ -190,10 +191,7 @@ impl ColorMode {
         if ["kitty", "alacritty", "foot", "ghostty", "wezterm"].iter().any(|t| term.contains(t)) {
             return Self::TrueColor;
         }
-        if term.contains("256color") {
-            return Self::Ansi256;
-        }
-        Self::Ansi16
+        if term.contains("256color") { Self::Ansi256 } else { Self::Ansi16 }
     }
 
     fn fg(self, rgb: [u8; 3]) -> String {
@@ -227,7 +225,102 @@ impl ColorMode {
     }
 }
 
-/// Maps an RGB colour to the nearest xterm-256 palette index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewMode {
+    /// Full-resolution PNG via inline Kitty graphics protocol (Konsole, Kitty, Ghostty, WezTerm).
+    Kitty,
+    /// 2×4 Unicode Braille dots — 4× sharper than half-blocks and works in every terminal.
+    Braille,
+}
+
+impl PreviewMode {
+    fn detect(color: ColorMode) -> Self {
+        if color == ColorMode::Plain {
+            return Self::Braille;
+        }
+        // Raw APC graphics escapes break inside tmux/screen without passthrough.
+        if env::var_os("TMUX").is_some_and(|v| !v.is_empty())
+            || env::var_os("STY").is_some_and(|v| !v.is_empty())
+        {
+            return Self::Braille;
+        }
+        let has = |var: &str| env::var_os(var).is_some_and(|v| !v.is_empty());
+        let term = env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+        let prog = env::var("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
+        let kitty_env = has("KITTY_WINDOW_ID")
+            || has("GHOSTTY_RESOURCES_DIR")
+            || has("KONSOLE_VERSION")
+            || ["kitty", "ghostty", "wezterm"].iter().any(|t| term.contains(t) || prog.contains(t));
+        if kitty_env { Self::Kitty } else { Self::Braille }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreviewCacheKey {
+    face: ClockFace,
+    color: [u8; 3],
+    background: [u8; 3],
+    brightness_bits: u32,
+    night_dim_bits: Option<u32>,
+    night_hours: NightHours,
+    seconds: SecondsStyle,
+    twelve_hour: bool,
+    glow: bool,
+    slant: bool,
+    pulse_colon: bool,
+    preview_night: bool,
+    preview_odd_second: bool,
+    inner_w: usize,
+    img_rows: usize,
+    mode: PreviewMode,
+}
+
+impl PreviewCacheKey {
+    fn from_state(
+        state: &WizardState,
+        meta: &ScreenMeta<'_>,
+        inner_w: usize,
+        img_rows: usize,
+        mode: PreviewMode,
+    ) -> Self {
+        Self {
+            face: state.face,
+            color: state.color,
+            background: state.background,
+            brightness_bits: state.brightness.to_bits(),
+            night_dim_bits: state.night_dim.map(f32::to_bits),
+            night_hours: state.night_hours,
+            seconds: state.seconds,
+            twelve_hour: state.twelve_hour,
+            glow: state.glow,
+            slant: state.slant,
+            pulse_colon: state.pulse_colon,
+            preview_night: meta.preview_night,
+            preview_odd_second: meta.preview_odd_second,
+            inner_w,
+            img_rows,
+            mode,
+        }
+    }
+}
+
+struct PreviewCache {
+    entry: Option<(PreviewCacheKey, String)>,
+}
+
+impl PreviewCache {
+    fn new() -> Self {
+        Self { entry: None }
+    }
+
+    fn get_or_render(&mut self, key: PreviewCacheKey, build: impl FnOnce() -> String) -> &str {
+        if !matches!(&self.entry, Some((k, _)) if k == &key) {
+            self.entry = Some((key, build()));
+        }
+        &self.entry.as_ref().expect("just populated").1
+    }
+}
+
 fn rgb_to_ansi256(rgb: [u8; 3]) -> u8 {
     let [r, g, b] = rgb;
     if r == g && g == b {
@@ -245,42 +338,41 @@ fn rgb_to_ansi256(rgb: [u8; 3]) -> u8 {
 
 fn rgb_to_ansi16(rgb: [u8; 3], is_bg: bool) -> u8 {
     let [r, g, b] = rgb;
-    let max = r.max(g).max(b);
-    let base = if max < 32 {
-        30 // black
+    let base = if r.max(g).max(b) < 32 {
+        30
     } else if r > 180 && g > 180 && b > 180 {
-        37 // white
+        37
     } else if r >= g && r >= b && g > 100 && b < 100 {
-        33 // yellow / amber
+        33
     } else if r >= g && r >= b {
-        31 // red / rose
+        31
     } else if g >= r && g >= b {
-        32 // green
+        32
     } else if b >= r && g > 140 {
-        36 // cyan / ice
+        36
     } else if r > 110 && b > 140 {
-        35 // magenta / violet
+        35
     } else {
-        34 // blue
+        34
     };
     if is_bg { base + 10 } else { base }
 }
 
-/// Ensure UI accents stay visible even if the user picks a very dark clock colour.
 fn ui_accent(rgb: [u8; 3]) -> [u8; 3] {
     let lum = rgb[0] as u16 * 3 + rgb[1] as u16 * 6 + rgb[2] as u16;
     if lum < 450 { [0xff, 0xb0, 0x00] } else { rgb }
 }
 
 /// Guard that places the terminal in raw mode on the alternate screen and
-/// always restores the previous state on drop.
+/// always restores the previous state (and clears any Kitty image) on drop.
 struct RawTerminal {
     saved_stty: String,
     alt_screen: bool,
+    uses_kitty: bool,
 }
 
 impl RawTerminal {
-    fn enter() -> Result<Self> {
+    fn enter(uses_kitty: bool) -> Result<Self> {
         let out = Command::new("stty")
             .arg("-g")
             .stdin(Stdio::inherit())
@@ -296,7 +388,7 @@ impl RawTerminal {
             bail!("`stty -g` returned empty settings");
         }
 
-        let mut term = Self { saved_stty, alt_screen: false };
+        let mut term = Self { saved_stty, alt_screen: false, uses_kitty };
         term.apply_raw()?;
         let mut stdout = io::stdout();
         write!(stdout, "\x1b[?1049h\x1b[?25l")?;
@@ -306,8 +398,7 @@ impl RawTerminal {
     }
 
     fn apply_raw(&self) -> Result<()> {
-        // `min 0 time 1` (100 ms read timeout) lets us distinguish a lone Esc
-        // keypress from escape-prefixed arrow keys without unsafe/libc.
+        // `min 0 time 1` (100 ms timeout) separates a lone Esc from arrow keys without unsafe/libc.
         let status = Command::new("stty")
             .args(["-icanon", "-echo", "-isig", "min", "0", "time", "1"])
             .stdin(Stdio::inherit())
@@ -355,6 +446,9 @@ impl RawTerminal {
 
     fn with_normal_screen<T>(&self, f: impl FnOnce() -> T) -> T {
         let mut stdout = io::stdout();
+        if self.uses_kitty {
+            let _ = stdout.write_all(KITTY_DELETE_SEQ.as_bytes());
+        }
         let _ = write!(stdout, "\x1b[?25h\x1b[?1049l");
         let _ = stdout.flush();
         self.restore_stty();
@@ -371,8 +465,7 @@ impl RawTerminal {
     fn prompt_line(&self, prompt: &str, color: ColorMode) -> Result<Option<String>> {
         self.restore_stty();
         let mut stdout = io::stdout();
-        write!(stdout, "\n  {}{}{}", color.bold(), prompt, color.reset())?;
-        write!(stdout, "\x1b[?25h")?;
+        write!(stdout, "\n  {}{}{}\x1b[?25h", color.bold(), prompt, color.reset())?;
         stdout.flush()?;
 
         let mut line = String::new();
@@ -385,8 +478,8 @@ impl RawTerminal {
         match read_res {
             Ok(0) => Ok(None),
             Ok(_) => {
-                let trimmed = line.trim().to_string();
-                if trimmed.is_empty() { Ok(None) } else { Ok(Some(trimmed)) }
+                let trimmed = line.trim();
+                if trimmed.is_empty() { Ok(None) } else { Ok(Some(trimmed.to_string())) }
             }
             Err(e) => Err(e).context("reading input"),
         }
@@ -396,6 +489,9 @@ impl RawTerminal {
 impl Drop for RawTerminal {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
+        if self.uses_kitty {
+            let _ = stdout.write_all(KITTY_DELETE_SEQ.as_bytes());
+        }
         let _ = write!(stdout, "\x1b[?25h");
         if self.alt_screen {
             let _ = write!(stdout, "\x1b[?1049l");
@@ -440,14 +536,7 @@ fn read_key() -> io::Result<Key> {
             b'j' | b'J' => Key::Down,
             b'1'..=b'9' => Key::Digit((b - b'1') as usize),
             0x1b => match read_byte()? {
-                Some(b'[') => match read_byte()? {
-                    Some(b'A') => Key::Up,
-                    Some(b'B') => Key::Down,
-                    Some(b'D') => Key::Back,
-                    Some(b'C') => Key::Enter,
-                    _ => continue,
-                },
-                Some(b'O') => match read_byte()? {
+                Some(b'[') | Some(b'O') => match read_byte()? {
                     Some(b'A') => Key::Up,
                     Some(b'B') => Key::Down,
                     Some(b'D') => Key::Back,
@@ -466,12 +555,12 @@ struct SelectOption {
     label: String,
     hint: String,
     swatch: Option<[u8; 3]>,
-    badge: Option<&'static str>,
+    badge: &'static str,
 }
 
 impl SelectOption {
     fn new(label: impl Into<String>, hint: impl Into<String>) -> Self {
-        Self { label: label.into(), hint: hint.into(), swatch: None, badge: None }
+        Self { label: label.into(), hint: hint.into(), swatch: None, badge: "" }
     }
 
     fn with_swatch(mut self, rgb: [u8; 3]) -> Self {
@@ -480,7 +569,14 @@ impl SelectOption {
     }
 
     fn with_badge(mut self, badge: &'static str) -> Self {
-        self.badge = Some(badge);
+        self.badge = badge;
+        self
+    }
+
+    fn current_if(mut self, is_current: bool) -> Self {
+        if is_current {
+            self.badge = "current";
+        }
         self
     }
 }
@@ -492,19 +588,6 @@ enum SelectOutcome {
     Quit,
 }
 
-struct WizardCtx {
-    term: RawTerminal,
-    color: ColorMode,
-    lang: String,
-    detected_battery: Option<String>,
-    config_path: PathBuf,
-    config_existed: bool,
-    config_warning: Option<String>,
-    allow_preview: bool,
-    wayland_available: bool,
-    notice: Option<String>,
-}
-
 struct ScreenMeta<'a> {
     step_num: usize,
     total_steps: usize,
@@ -514,6 +597,57 @@ struct ScreenMeta<'a> {
     preview_night: bool,
     preview_odd_second: bool,
     extra_chrome_rows: usize,
+}
+
+impl<'a> ScreenMeta<'a> {
+    fn new(
+        step_num: usize,
+        total_steps: usize,
+        title: &'a str,
+        subtitle: &'a str,
+        preview_label: &'a str,
+    ) -> Self {
+        Self {
+            step_num,
+            total_steps,
+            title,
+            subtitle,
+            preview_label,
+            preview_night: false,
+            preview_odd_second: false,
+            extra_chrome_rows: 0,
+        }
+    }
+
+    fn night(mut self) -> Self {
+        self.preview_night = true;
+        self
+    }
+
+    fn odd_second(mut self, odd: bool) -> Self {
+        self.preview_odd_second = odd;
+        self
+    }
+
+    fn extra_chrome(mut self, rows: usize) -> Self {
+        self.extra_chrome_rows = rows;
+        self
+    }
+}
+
+struct WizardCtx {
+    term: RawTerminal,
+    color: ColorMode,
+    preview_mode: PreviewMode,
+    preview_cache: PreviewCache,
+    lang: String,
+    detected_battery: Option<String>,
+    config_path: PathBuf,
+    config_existed: bool,
+    config_warning: Option<String>,
+    allow_preview: bool,
+    wayland_available: bool,
+    notice: Option<String>,
 }
 
 enum StepResult {
@@ -539,10 +673,13 @@ pub fn run(opts: SetupOptions) -> Result<()> {
     let initial_state = WizardState::from_config(&initial_cfg);
     let mut state = initial_state.clone();
 
-    let ctx_term = RawTerminal::enter()?;
+    let color = ColorMode::detect();
+    let preview_mode = PreviewMode::detect(color);
     let mut ctx = WizardCtx {
-        term: ctx_term,
-        color: ColorMode::detect(),
+        term: RawTerminal::enter(preview_mode == PreviewMode::Kitty)?,
+        color,
+        preview_mode,
+        preview_cache: PreviewCache::new(),
         lang: locale::system_lang(),
         detected_battery: battery::read().map(|b| b.label()),
         config_path,
@@ -557,25 +694,23 @@ pub fn run(opts: SetupOptions) -> Result<()> {
     let saved_state = loop {
         let steps = active_steps(&state);
         let idx = steps.iter().position(|&s| s == step).unwrap_or(0);
-        let step_num = idx + 1;
-        let total = steps.len();
+        let (num, total) = (idx + 1, steps.len());
 
         let res = match step {
-            Step::Face => step_face(&mut ctx, &mut state, step_num, total)?,
-            Step::Color => step_color(&mut ctx, &mut state, step_num, total)?,
-            Step::Background => step_background(&mut ctx, &mut state, step_num, total)?,
-            Step::TimeFormat => step_time_format(&mut ctx, &mut state, step_num, total)?,
-            Step::Seconds => step_seconds(&mut ctx, &mut state, step_num, total)?,
-            Step::Date => step_date(&mut ctx, &mut state, step_num, total)?,
-            Step::Brightness => step_brightness(&mut ctx, &mut state, step_num, total)?,
-            Step::NightDim => step_night_dim(&mut ctx, &mut state, step_num, total)?,
-            Step::NightHours => step_night_hours(&mut ctx, &mut state, step_num, total)?,
-            Step::Effects => step_effects(&mut ctx, &mut state, step_num, total)?,
-            Step::Timeout => step_timeout(&mut ctx, &mut state, step_num, total)?,
-            Step::Review => step_review(&mut ctx, &mut state, step_num, total)?,
+            Step::Face => step_face(&mut ctx, &mut state, num, total)?,
+            Step::Color => step_color(&mut ctx, &mut state, num, total)?,
+            Step::Background => step_background(&mut ctx, &mut state, num, total)?,
+            Step::TimeFormat => step_time_format(&mut ctx, &mut state, num, total)?,
+            Step::Seconds => step_seconds(&mut ctx, &mut state, num, total)?,
+            Step::Date => step_date(&mut ctx, &mut state, num, total)?,
+            Step::Brightness => step_brightness(&mut ctx, &mut state, num, total)?,
+            Step::NightDim => step_night_dim(&mut ctx, &mut state, num, total)?,
+            Step::NightHours => step_night_hours(&mut ctx, &mut state, num, total)?,
+            Step::Effects => step_effects(&mut ctx, &mut state, num, total)?,
+            Step::Timeout => step_timeout(&mut ctx, &mut state, num, total)?,
+            Step::Review => step_review(&mut ctx, &mut state, num, total)?,
         };
 
-        // Clear one-shot notices after the user moves off the step.
         ctx.notice = None;
         match res {
             StepResult::Next => {
@@ -585,11 +720,8 @@ pub fn run(opts: SetupOptions) -> Result<()> {
                     step = updated[cur + 1];
                 }
             }
-            StepResult::Back => {
-                if idx > 0 {
-                    step = steps[idx - 1];
-                }
-            }
+            StepResult::Back if idx > 0 => step = steps[idx - 1],
+            StepResult::Back => {}
             StepResult::Restart => {
                 state = initial_state.clone();
                 step = Step::Face;
@@ -604,8 +736,7 @@ pub fn run(opts: SetupOptions) -> Result<()> {
         }
     };
 
-    let cfg = saved_state.to_config();
-    let backup = config::write_to(&ctx.config_path, &cfg)?;
+    let backup = config::write_to(&ctx.config_path, &saved_state.to_config())?;
     let systemd_status = if opts.setup_systemd {
         step_systemd(&mut ctx, &saved_state)?
     } else {
@@ -613,7 +744,6 @@ pub fn run(opts: SetupOptions) -> Result<()> {
     };
 
     let config_path = ctx.config_path.clone();
-    let color = ctx.color;
     drop(ctx);
 
     print_done_summary(&config_path, backup.as_deref(), &saved_state, &systemd_status, color);
@@ -635,6 +765,38 @@ fn load_initial_config(path: &Path) -> (Config, bool, Option<String>) {
     }
 }
 
+enum PresetOutcome<T> {
+    Preset(usize),
+    Custom(T),
+    Nav(StepResult),
+}
+
+/// Shared driver for preset lists with a trailing "Custom..." prompt.
+fn run_preset_step<T>(
+    ctx: &mut WizardCtx,
+    meta: &ScreenMeta<'_>,
+    options: &[SelectOption],
+    mut cursor: usize,
+    custom_prompt: &str,
+    parse_custom: impl Fn(&str) -> std::result::Result<T, String>,
+    preview_fn: impl Fn(usize) -> WizardState,
+) -> Result<PresetOutcome<T>> {
+    let preset_count = options.len() - 1;
+    loop {
+        match run_select(ctx, meta, options, &mut cursor, &preview_fn)? {
+            SelectOutcome::Picked(i) if i < preset_count => return Ok(PresetOutcome::Preset(i)),
+            SelectOutcome::Picked(_) => {
+                if let Some(val) = prompt_validated(ctx, custom_prompt, &parse_custom)? {
+                    return Ok(PresetOutcome::Custom(val));
+                }
+            }
+            SelectOutcome::Back => return Ok(PresetOutcome::Nav(StepResult::Back)),
+            SelectOutcome::Restart => return Ok(PresetOutcome::Nav(StepResult::Restart)),
+            SelectOutcome::Quit => return Ok(PresetOutcome::Nav(StepResult::Quit)),
+        }
+    }
+}
+
 fn step_face(
     ctx: &mut WizardCtx,
     state: &mut WizardState,
@@ -642,28 +804,23 @@ fn step_face(
     total: usize,
 ) -> Result<StepResult> {
     let choices = [ClockFace::SevenSeg, ClockFace::Minimal];
-    let mut cursor = choices.iter().position(|&f| f == state.face).unwrap_or(0);
+    let mut cursor = usize::from(state.face == ClockFace::Minimal);
     let options = vec![
         SelectOption::new("Seven-segment", "Classic vector digits with optional glow and slant")
             .with_badge(if state.face == ClockFace::SevenSeg { "current" } else { "default" }),
         SelectOption::new("Minimal", "Large clean typography using the embedded font")
-            .with_badge(if state.face == ClockFace::Minimal { "current" } else { "" }),
+            .current_if(state.face == ClockFace::Minimal),
     ];
-    let meta = ScreenMeta {
-        step_num: num,
-        total_steps: total,
-        title: "Choose a clock face",
-        subtitle: "Move with arrow keys to preview each face live.",
-        preview_label: "face",
-        preview_night: false,
-        preview_odd_second: false,
-        extra_chrome_rows: 0,
-    };
-
-    match run_select(ctx, &meta, &options, &mut cursor, |sel| {
-        let mut p = state.clone();
-        p.face = choices[sel];
-        p
+    let meta = ScreenMeta::new(
+        num,
+        total,
+        "Choose a clock face",
+        "Move with arrow keys to preview each face live.",
+        "face",
+    );
+    match run_select(ctx, &meta, &options, &mut cursor, |sel| WizardState {
+        face: choices[sel],
+        ..state.clone()
     })? {
         SelectOutcome::Picked(i) => {
             state.face = choices[i];
@@ -672,6 +829,79 @@ fn step_face(
         SelectOutcome::Back => Ok(StepResult::Back),
         SelectOutcome::Restart => Ok(StepResult::Restart),
         SelectOutcome::Quit => Ok(StepResult::Quit),
+    }
+}
+
+struct ColorStepSpec<'a> {
+    presets: &'a [(&'a str, [u8; 3], &'a str)],
+    title: &'a str,
+    subtitle: &'a str,
+    preview_label: &'a str,
+    prompt: &'a str,
+    is_bg: bool,
+}
+
+fn step_color_preset(
+    ctx: &mut WizardCtx,
+    state: &mut WizardState,
+    num: usize,
+    total: usize,
+    spec: &ColorStepSpec<'_>,
+) -> Result<StepResult> {
+    let current = if spec.is_bg { state.background } else { state.color };
+    let matched = spec.presets.iter().position(|&(_, rgb, _)| rgb == current);
+    let cursor = matched.unwrap_or(spec.presets.len());
+    let mut options: Vec<SelectOption> = spec
+        .presets
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, rgb, desc))| {
+            SelectOption::new(name, desc).with_swatch(rgb).current_if(matched == Some(i))
+        })
+        .collect();
+    options.push(
+        SelectOption::new(
+            if matched.is_none() {
+                format!("Custom ({})", clock::format_hex(current))
+            } else {
+                "Custom hex color".to_string()
+            },
+            "Enter any #rrggbb value",
+        )
+        .with_swatch(current)
+        .current_if(matched.is_none()),
+    );
+
+    let meta = ScreenMeta::new(num, total, spec.title, spec.subtitle, spec.preview_label);
+    let base = state.clone();
+    match run_preset_step(ctx, &meta, &options, cursor, spec.prompt, clock::parse_color, |sel| {
+        let mut p = base.clone();
+        if sel < spec.presets.len() {
+            if spec.is_bg {
+                p.background = spec.presets[sel].1;
+            } else {
+                p.color = spec.presets[sel].1;
+            }
+        }
+        p
+    })? {
+        PresetOutcome::Preset(i) => {
+            if spec.is_bg {
+                state.background = spec.presets[i].1;
+            } else {
+                state.color = spec.presets[i].1;
+            }
+            Ok(StepResult::Next)
+        }
+        PresetOutcome::Custom(rgb) => {
+            if spec.is_bg {
+                state.background = rgb;
+            } else {
+                state.color = rgb;
+            }
+            Ok(StepResult::Next)
+        }
+        PresetOutcome::Nav(res) => Ok(res),
     }
 }
 
@@ -689,67 +919,20 @@ fn step_color(
         ("Violet", [0xb7, 0x94, 0xf6], "Muted lavender"),
         ("White", [0xf2, 0xf2, 0xf2], "Clean neutral white"),
     ];
-    let mut cursor =
-        PRESETS.iter().position(|&(_, rgb, _)| rgb == state.color).unwrap_or(PRESETS.len());
-    let mut options: Vec<SelectOption> = PRESETS
-        .iter()
-        .map(|&(name, rgb, desc)| {
-            let badge = if rgb == state.color { "current" } else { "" };
-            SelectOption::new(name, desc).with_swatch(rgb).with_badge(badge)
-        })
-        .collect();
-    let custom_label = if PRESETS.iter().any(|&(_, rgb, _)| rgb == state.color) {
-        "Custom hex color".to_string()
-    } else {
-        format!("Custom ({})", clock::format_hex(state.color))
-    };
-    let custom_opt = SelectOption::new(custom_label, "Enter any #rrggbb value")
-        .with_swatch(state.color)
-        .with_badge(if PRESETS.iter().any(|&(_, rgb, _)| rgb == state.color) {
-            ""
-        } else {
-            "current"
-        });
-    options.push(custom_opt);
-
-    let meta = ScreenMeta {
-        step_num: num,
-        total_steps: total,
-        title: "Choose an accent color",
-        subtitle: "Sets the color of the clock digits, seconds bar, and labels.",
-        preview_label: "color",
-        preview_night: false,
-        preview_odd_second: false,
-        extra_chrome_rows: 0,
-    };
-
-    loop {
-        match run_select(ctx, &meta, &options, &mut cursor, |sel| {
-            let mut p = state.clone();
-            if sel < PRESETS.len() {
-                p.color = PRESETS[sel].1;
-            }
-            p
-        })? {
-            SelectOutcome::Picked(i) if i < PRESETS.len() => {
-                state.color = PRESETS[i].1;
-                return Ok(StepResult::Next);
-            }
-            SelectOutcome::Picked(_) => {
-                if let Some(rgb) = prompt_validated(
-                    ctx,
-                    "Accent color (name or #rrggbb, Enter to go back): ",
-                    clock::parse_color,
-                )? {
-                    state.color = rgb;
-                    return Ok(StepResult::Next);
-                }
-            }
-            SelectOutcome::Back => return Ok(StepResult::Back),
-            SelectOutcome::Restart => return Ok(StepResult::Restart),
-            SelectOutcome::Quit => return Ok(StepResult::Quit),
-        }
-    }
+    step_color_preset(
+        ctx,
+        state,
+        num,
+        total,
+        &ColorStepSpec {
+            presets: &PRESETS,
+            title: "Choose an accent color",
+            subtitle: "Sets the color of the clock digits, seconds bar, and labels.",
+            preview_label: "color",
+            prompt: "Accent color (name or #rrggbb, Enter to go back): ",
+            is_bg: false,
+        },
+    )
 }
 
 fn step_background(
@@ -763,69 +946,20 @@ fn step_background(
         ("Charcoal", [0x0a, 0x0a, 0x0c], "#0a0a0c — subtle lifted dark grey"),
         ("Midnight blue", [0x06, 0x0a, 0x14], "#060a14 — deep cool navy"),
     ];
-    let mut cursor =
-        PRESETS.iter().position(|&(_, rgb, _)| rgb == state.background).unwrap_or(PRESETS.len());
-    let mut options: Vec<SelectOption> =
-        PRESETS
-            .iter()
-            .map(|&(name, rgb, desc)| {
-                SelectOption::new(name, desc)
-                    .with_swatch(rgb)
-                    .with_badge(if rgb == state.background { "current" } else { "" })
-            })
-            .collect();
-    let is_custom = !PRESETS.iter().any(|&(_, rgb, _)| rgb == state.background);
-    options.push(
-        SelectOption::new(
-            if is_custom {
-                format!("Custom ({})", clock::format_hex(state.background))
-            } else {
-                "Custom hex color".to_string()
-            },
-            "Enter any #rrggbb background",
-        )
-        .with_swatch(state.background)
-        .with_badge(if is_custom { "current" } else { "" }),
-    );
-
-    let meta = ScreenMeta {
-        step_num: num,
-        total_steps: total,
-        title: "Choose a background color",
-        subtitle: "Pure black is recommended for OLED panels.",
-        preview_label: "background",
-        preview_night: false,
-        preview_odd_second: false,
-        extra_chrome_rows: 0,
-    };
-
-    loop {
-        match run_select(ctx, &meta, &options, &mut cursor, |sel| {
-            let mut p = state.clone();
-            if sel < PRESETS.len() {
-                p.background = PRESETS[sel].1;
-            }
-            p
-        })? {
-            SelectOutcome::Picked(i) if i < PRESETS.len() => {
-                state.background = PRESETS[i].1;
-                return Ok(StepResult::Next);
-            }
-            SelectOutcome::Picked(_) => {
-                if let Some(rgb) = prompt_validated(
-                    ctx,
-                    "Background color (name or #rrggbb, Enter to go back): ",
-                    clock::parse_color,
-                )? {
-                    state.background = rgb;
-                    return Ok(StepResult::Next);
-                }
-            }
-            SelectOutcome::Back => return Ok(StepResult::Back),
-            SelectOutcome::Restart => return Ok(StepResult::Restart),
-            SelectOutcome::Quit => return Ok(StepResult::Quit),
-        }
-    }
+    step_color_preset(
+        ctx,
+        state,
+        num,
+        total,
+        &ColorStepSpec {
+            presets: &PRESETS,
+            title: "Choose a background color",
+            subtitle: "Pure black is recommended for OLED panels.",
+            preview_label: "background",
+            prompt: "Background color (name or #rrggbb, Enter to go back): ",
+            is_bg: true,
+        },
+    )
 }
 
 fn step_time_format(
@@ -836,31 +970,19 @@ fn step_time_format(
 ) -> Result<StepResult> {
     let mut cursor = usize::from(state.twelve_hour);
     let options = vec![
-        SelectOption::new("24-hour", "Example: 21:47").with_badge(if !state.twelve_hour {
-            "current"
-        } else {
-            ""
-        }),
-        SelectOption::new("12-hour", "Example: 9:47 PM").with_badge(if state.twelve_hour {
-            "current"
-        } else {
-            ""
-        }),
+        SelectOption::new("24-hour", "Example: 21:47").current_if(!state.twelve_hour),
+        SelectOption::new("12-hour", "Example: 9:47 PM").current_if(state.twelve_hour),
     ];
-    let meta = ScreenMeta {
-        step_num: num,
-        total_steps: total,
-        title: "Choose a time format",
-        subtitle: "12-hour mode adds an AM / PM label above the minutes.",
-        preview_label: "format",
-        preview_night: false,
-        preview_odd_second: false,
-        extra_chrome_rows: 0,
-    };
-    match run_select(ctx, &meta, &options, &mut cursor, |sel| {
-        let mut p = state.clone();
-        p.twelve_hour = sel == 1;
-        p
+    let meta = ScreenMeta::new(
+        num,
+        total,
+        "Choose a time format",
+        "12-hour mode adds an AM / PM label above the minutes.",
+        "format",
+    );
+    match run_select(ctx, &meta, &options, &mut cursor, |sel| WizardState {
+        twelve_hour: sel == 1,
+        ..state.clone()
     })? {
         SelectOutcome::Picked(i) => {
             state.twelve_hour = i == 1;
@@ -882,26 +1004,22 @@ fn step_seconds(
     let mut cursor = choices.iter().position(|&s| s == state.seconds).unwrap_or(0);
     let options = vec![
         SelectOption::new("Progress bar", "Thin sweeping bar below the clock")
-            .with_badge(if state.seconds == SecondsStyle::Bar { "current" } else { "" }),
+            .current_if(state.seconds == SecondsStyle::Bar),
         SelectOption::new("Digits", "Smaller seconds readout under the clock")
-            .with_badge(if state.seconds == SecondsStyle::Digits { "current" } else { "" }),
+            .current_if(state.seconds == SecondsStyle::Digits),
         SelectOption::new("Off", "Show hours and minutes only")
-            .with_badge(if state.seconds == SecondsStyle::Off { "current" } else { "" }),
+            .current_if(state.seconds == SecondsStyle::Off),
     ];
-    let meta = ScreenMeta {
-        step_num: num,
-        total_steps: total,
-        title: "How should seconds be displayed?",
-        subtitle: "The preview is paused at :42 so you can compare each style.",
-        preview_label: "seconds",
-        preview_night: false,
-        preview_odd_second: false,
-        extra_chrome_rows: 0,
-    };
-    match run_select(ctx, &meta, &options, &mut cursor, |sel| {
-        let mut p = state.clone();
-        p.seconds = choices[sel];
-        p
+    let meta = ScreenMeta::new(
+        num,
+        total,
+        "How should seconds be displayed?",
+        "The preview is paused at :42 so you can compare each style.",
+        "seconds",
+    );
+    match run_select(ctx, &meta, &options, &mut cursor, |sel| WizardState {
+        seconds: choices[sel],
+        ..state.clone()
     })? {
         SelectOutcome::Picked(i) => {
             state.seconds = choices[i];
@@ -931,27 +1049,16 @@ fn step_date(
     } else {
         PRESETS.iter().position(|&(_, fmt)| fmt == state.date_format)
     };
-    let mut cursor = matched.unwrap_or(PRESETS.len() + 1);
-
+    let cursor = matched.unwrap_or(PRESETS.len() + 1);
     let mut options: Vec<SelectOption> = PRESETS
         .iter()
         .enumerate()
         .map(|(i, &(label, fmt))| {
-            let example = locale::format_date(&sample, fmt, &ctx.lang);
-            SelectOption::new(label, example).with_badge(if matched == Some(i) {
-                "current"
-            } else {
-                ""
-            })
+            SelectOption::new(label, locale::format_date(&sample, fmt, &ctx.lang))
+                .current_if(matched == Some(i))
         })
         .collect();
-    options.push(
-        SelectOption::new("Hidden", "Do not show a date line").with_badge(if !state.date {
-            "current"
-        } else {
-            ""
-        }),
-    );
+    options.push(SelectOption::new("Hidden", "Do not show a date line").current_if(!state.date));
     let is_custom = state.date && matched.is_none();
     options.push(
         SelectOption::new(
@@ -966,23 +1073,26 @@ fn step_date(
                 "e.g. %a %d/%m/%Y".to_string()
             },
         )
-        .with_badge(if is_custom { "current" } else { "" }),
+        .current_if(is_custom),
     );
 
-    let meta = ScreenMeta {
-        step_num: num,
-        total_steps: total,
-        title: "Choose a date format",
-        subtitle: "Weekday and month names automatically follow your system locale.",
-        preview_label: "date",
-        preview_night: false,
-        preview_odd_second: false,
-        extra_chrome_rows: 0,
-    };
-
-    loop {
-        match run_select(ctx, &meta, &options, &mut cursor, |sel| {
-            let mut p = state.clone();
+    let meta = ScreenMeta::new(
+        num,
+        total,
+        "Choose a date format",
+        "Weekday and month names automatically follow your system locale.",
+        "date",
+    );
+    let base = state.clone();
+    match run_preset_step(
+        ctx,
+        &meta,
+        &options,
+        cursor,
+        "strftime pattern (Enter to go back): ",
+        clock::validate_date_format,
+        |sel| {
+            let mut p = base.clone();
             if sel < PRESETS.len() {
                 p.date = true;
                 p.date_format = PRESETS[sel].1.to_string();
@@ -990,31 +1100,23 @@ fn step_date(
                 p.date = false;
             }
             p
-        })? {
-            SelectOutcome::Picked(i) if i < PRESETS.len() => {
+        },
+    )? {
+        PresetOutcome::Preset(i) => {
+            if i < PRESETS.len() {
                 state.date = true;
                 state.date_format = PRESETS[i].1.to_string();
-                return Ok(StepResult::Next);
-            }
-            SelectOutcome::Picked(i) if i == PRESETS.len() => {
+            } else {
                 state.date = false;
-                return Ok(StepResult::Next);
             }
-            SelectOutcome::Picked(_) => {
-                if let Some(fmt) = prompt_validated(
-                    ctx,
-                    "strftime pattern (Enter to go back): ",
-                    clock::validate_date_format,
-                )? {
-                    state.date = true;
-                    state.date_format = fmt;
-                    return Ok(StepResult::Next);
-                }
-            }
-            SelectOutcome::Back => return Ok(StepResult::Back),
-            SelectOutcome::Restart => return Ok(StepResult::Restart),
-            SelectOutcome::Quit => return Ok(StepResult::Quit),
+            Ok(StepResult::Next)
         }
+        PresetOutcome::Custom(fmt) => {
+            state.date = true;
+            state.date_format = fmt;
+            Ok(StepResult::Next)
+        }
+        PresetOutcome::Nav(res) => Ok(res),
     }
 }
 
@@ -1032,17 +1134,11 @@ fn step_brightness(
         ("20%", 0.2, "Ultra dim"),
     ];
     let matched = PRESETS.iter().position(|&(_, v, _)| (v - state.brightness).abs() < 0.005);
-    let mut cursor = matched.unwrap_or(PRESETS.len());
+    let cursor = matched.unwrap_or(PRESETS.len());
     let mut options: Vec<SelectOption> = PRESETS
         .iter()
         .enumerate()
-        .map(|(i, &(label, _, desc))| {
-            SelectOption::new(label, desc).with_badge(if matched == Some(i) {
-                "current"
-            } else {
-                ""
-            })
-        })
+        .map(|(i, &(label, _, desc))| SelectOption::new(label, desc).current_if(matched == Some(i)))
         .collect();
     options.push(
         SelectOption::new(
@@ -1053,46 +1149,41 @@ fn step_brightness(
             },
             "Any value from 0.05 to 1.0",
         )
-        .with_badge(if matched.is_none() { "current" } else { "" }),
+        .current_if(matched.is_none()),
     );
 
-    let meta = ScreenMeta {
-        step_num: num,
-        total_steps: total,
-        title: "Choose overall brightness",
-        subtitle: "Dims the clock smoothly toward your background color.",
-        preview_label: "brightness",
-        preview_night: false,
-        preview_odd_second: false,
-        extra_chrome_rows: 0,
-    };
-
-    loop {
-        match run_select(ctx, &meta, &options, &mut cursor, |sel| {
-            let mut p = state.clone();
+    let meta = ScreenMeta::new(
+        num,
+        total,
+        "Choose overall brightness",
+        "Dims the clock smoothly toward your background color.",
+        "brightness",
+    );
+    let base = state.clone();
+    match run_preset_step(
+        ctx,
+        &meta,
+        &options,
+        cursor,
+        "Brightness multiplier 0.05..=1.0 (Enter to go back): ",
+        clock::parse_brightness,
+        |sel| {
             if sel < PRESETS.len() {
-                p.brightness = PRESETS[sel].1;
+                WizardState { brightness: PRESETS[sel].1, ..base.clone() }
+            } else {
+                base.clone()
             }
-            p
-        })? {
-            SelectOutcome::Picked(i) if i < PRESETS.len() => {
-                state.brightness = PRESETS[i].1;
-                return Ok(StepResult::Next);
-            }
-            SelectOutcome::Picked(_) => {
-                if let Some(v) = prompt_validated(
-                    ctx,
-                    "Brightness multiplier 0.05..=1.0 (Enter to go back): ",
-                    clock::parse_brightness,
-                )? {
-                    state.brightness = v;
-                    return Ok(StepResult::Next);
-                }
-            }
-            SelectOutcome::Back => return Ok(StepResult::Back),
-            SelectOutcome::Restart => return Ok(StepResult::Restart),
-            SelectOutcome::Quit => return Ok(StepResult::Quit),
+        },
+    )? {
+        PresetOutcome::Preset(i) => {
+            state.brightness = PRESETS[i].1;
+            Ok(StepResult::Next)
         }
+        PresetOutcome::Custom(v) => {
+            state.brightness = v;
+            Ok(StepResult::Next)
+        }
+        PresetOutcome::Nav(res) => Ok(res),
     }
 }
 
@@ -1113,17 +1204,11 @@ fn step_night_dim(
         (Some(a), Some(b)) => (a - b).abs() < 0.005,
         _ => false,
     });
-    let mut cursor = matched.unwrap_or(PRESETS.len());
+    let cursor = matched.unwrap_or(PRESETS.len());
     let mut options: Vec<SelectOption> = PRESETS
         .iter()
         .enumerate()
-        .map(|(i, &(label, _, desc))| {
-            SelectOption::new(label, desc).with_badge(if matched == Some(i) {
-                "current"
-            } else {
-                ""
-            })
-        })
+        .map(|(i, &(label, _, desc))| SelectOption::new(label, desc).current_if(matched == Some(i)))
         .collect();
     options.push(
         SelectOption::new(
@@ -1134,46 +1219,42 @@ fn step_night_dim(
             },
             "Any value from 0.05 to 1.0",
         )
-        .with_badge(if matched.is_none() { "current" } else { "" }),
+        .current_if(matched.is_none()),
     );
 
-    let meta = ScreenMeta {
-        step_num: num,
-        total_steps: total,
-        title: "Enable automatic night-time dimming?",
-        subtitle: "Preview simulates local night hours so you can see the effect.",
-        preview_label: "night dim",
-        preview_night: true,
-        preview_odd_second: false,
-        extra_chrome_rows: 0,
-    };
-
-    loop {
-        match run_select(ctx, &meta, &options, &mut cursor, |sel| {
-            let mut p = state.clone();
+    let meta = ScreenMeta::new(
+        num,
+        total,
+        "Enable automatic night-time dimming?",
+        "Preview simulates local night hours so you can see the effect.",
+        "night dim",
+    )
+    .night();
+    let base = state.clone();
+    match run_preset_step(
+        ctx,
+        &meta,
+        &options,
+        cursor,
+        "Night dimming multiplier 0.05..=1.0 (Enter to go back): ",
+        clock::parse_brightness,
+        |sel| {
             if sel < PRESETS.len() {
-                p.night_dim = PRESETS[sel].1;
+                WizardState { night_dim: PRESETS[sel].1, ..base.clone() }
+            } else {
+                base.clone()
             }
-            p
-        })? {
-            SelectOutcome::Picked(i) if i < PRESETS.len() => {
-                state.night_dim = PRESETS[i].1;
-                return Ok(StepResult::Next);
-            }
-            SelectOutcome::Picked(_) => {
-                if let Some(v) = prompt_validated(
-                    ctx,
-                    "Night dimming multiplier 0.05..=1.0 (Enter to go back): ",
-                    clock::parse_brightness,
-                )? {
-                    state.night_dim = Some(v);
-                    return Ok(StepResult::Next);
-                }
-            }
-            SelectOutcome::Back => return Ok(StepResult::Back),
-            SelectOutcome::Restart => return Ok(StepResult::Restart),
-            SelectOutcome::Quit => return Ok(StepResult::Quit),
+        },
+    )? {
+        PresetOutcome::Preset(i) => {
+            state.night_dim = PRESETS[i].1;
+            Ok(StepResult::Next)
         }
+        PresetOutcome::Custom(v) => {
+            state.night_dim = Some(v);
+            Ok(StepResult::Next)
+        }
+        PresetOutcome::Nav(res) => Ok(res),
     }
 }
 
@@ -1191,17 +1272,11 @@ fn step_night_hours(
     ];
     let current = clock::format_night_hours(state.night_hours);
     let matched = PRESETS.iter().position(|&(w, _)| w == current);
-    let mut cursor = matched.unwrap_or(PRESETS.len());
+    let cursor = matched.unwrap_or(PRESETS.len());
     let mut options: Vec<SelectOption> = PRESETS
         .iter()
         .enumerate()
-        .map(|(i, &(window, desc))| {
-            SelectOption::new(window, desc).with_badge(if matched == Some(i) {
-                "current"
-            } else {
-                ""
-            })
-        })
+        .map(|(i, &(window, desc))| SelectOption::new(window, desc).current_if(matched == Some(i)))
         .collect();
     options.push(
         SelectOption::new(
@@ -1212,48 +1287,44 @@ fn step_night_hours(
             },
             "Local 24-hour range as HH:MM-HH:MM",
         )
-        .with_badge(if matched.is_none() { "current" } else { "" }),
+        .current_if(matched.is_none()),
     );
 
-    let meta = ScreenMeta {
-        step_num: num,
-        total_steps: total,
-        title: "When should night dimming apply?",
-        subtitle: "Ranges crossing midnight (like 22:00-07:00) work automatically.",
-        preview_label: "night hours",
-        preview_night: true,
-        preview_odd_second: false,
-        extra_chrome_rows: 0,
-    };
-
-    loop {
-        match run_select(ctx, &meta, &options, &mut cursor, |sel| {
-            let mut p = state.clone();
+    let meta = ScreenMeta::new(
+        num,
+        total,
+        "When should night dimming apply?",
+        "Ranges crossing midnight (like 22:00-07:00) work automatically.",
+        "night hours",
+    )
+    .night();
+    let base = state.clone();
+    match run_preset_step(
+        ctx,
+        &meta,
+        &options,
+        cursor,
+        "Night hours as HH:MM-HH:MM (Enter to go back): ",
+        clock::parse_night_hours,
+        |sel| {
+            let mut p = base.clone();
             if sel < PRESETS.len() {
                 if let Ok(nh) = clock::parse_night_hours(PRESETS[sel].0) {
                     p.night_hours = nh;
                 }
             }
             p
-        })? {
-            SelectOutcome::Picked(i) if i < PRESETS.len() => {
-                state.night_hours = clock::parse_night_hours(PRESETS[i].0).expect("valid preset");
-                return Ok(StepResult::Next);
-            }
-            SelectOutcome::Picked(_) => {
-                if let Some(nh) = prompt_validated(
-                    ctx,
-                    "Night hours as HH:MM-HH:MM (Enter to go back): ",
-                    clock::parse_night_hours,
-                )? {
-                    state.night_hours = nh;
-                    return Ok(StepResult::Next);
-                }
-            }
-            SelectOutcome::Back => return Ok(StepResult::Back),
-            SelectOutcome::Restart => return Ok(StepResult::Restart),
-            SelectOutcome::Quit => return Ok(StepResult::Quit),
+        },
+    )? {
+        PresetOutcome::Preset(i) => {
+            state.night_hours = clock::parse_night_hours(PRESETS[i].0).expect("valid preset");
+            Ok(StepResult::Next)
         }
+        PresetOutcome::Custom(nh) => {
+            state.night_hours = nh;
+            Ok(StepResult::Next)
+        }
+        PresetOutcome::Nav(res) => Ok(res),
     }
 }
 
@@ -1275,8 +1346,7 @@ fn step_effects(
 ) -> Result<StepResult> {
     let mut keys = Vec::new();
     if state.face == ClockFace::SevenSeg {
-        keys.push(EffectKey::Glow);
-        keys.push(EffectKey::Slant);
+        keys.extend([EffectKey::Glow, EffectKey::Slant]);
     }
     keys.extend([EffectKey::PulseColon, EffectKey::Fade, EffectKey::Drift, EffectKey::Battery]);
 
@@ -1287,83 +1357,72 @@ fn step_effects(
     let mut cursor = 0usize;
 
     loop {
-        let items: Vec<(String, String, bool)> = keys
+        let items: Vec<(&str, &str, bool)> = keys
             .iter()
             .map(|&k| match k {
-                EffectKey::Glow => (
-                    "Soft glow".to_string(),
-                    "Subtle halo around lit seven-segment digits".to_string(),
-                    state.glow,
-                ),
-                EffectKey::Slant => (
-                    "Slanted digits".to_string(),
-                    "Slightly italicised seven-segment style".to_string(),
-                    state.slant,
-                ),
+                EffectKey::Glow => {
+                    ("Soft glow", "Subtle halo around lit seven-segment digits", state.glow)
+                }
+                EffectKey::Slant => {
+                    ("Slanted digits", "Slightly italicised seven-segment style", state.slant)
+                }
                 EffectKey::PulseColon => (
-                    "Pulse colon every second".to_string(),
-                    "Dim the colon on odd seconds (preview shows :43)".to_string(),
+                    "Pulse colon every second",
+                    "Dim the colon on odd seconds (preview shows :43)",
                     state.pulse_colon,
                 ),
-                EffectKey::Fade => (
-                    "Smooth fade-in".to_string(),
-                    "Gently fades in when the screensaver opens".to_string(),
-                    state.fade,
-                ),
+                EffectKey::Fade => {
+                    ("Smooth fade-in", "Gently fades in when the screensaver opens", state.fade)
+                }
                 EffectKey::Drift => (
-                    "Slow OLED drift".to_string(),
-                    "Shifts the clock slightly once a minute to prevent burn-in".to_string(),
+                    "Slow OLED drift",
+                    "Shifts the clock slightly once a minute to prevent burn-in",
                     state.drift,
                 ),
-                EffectKey::Battery => {
-                    ("Show laptop battery".to_string(), battery_hint.clone(), state.battery)
-                }
+                EffectKey::Battery => ("Show laptop battery", battery_hint.as_str(), state.battery),
             })
             .collect();
 
-        let odd_sec = matches!(keys[cursor], EffectKey::PulseColon);
-        let meta = ScreenMeta {
-            step_num: num,
-            total_steps: total,
-            title: "Fine-tune visual polish",
-            subtitle: "Space or 1-9 to toggle options · Enter to continue.",
-            preview_label: "effects",
-            preview_night: false,
-            preview_odd_second: odd_sec,
-            extra_chrome_rows: 0,
-        };
+        let meta = ScreenMeta::new(
+            num,
+            total,
+            "Fine-tune visual polish",
+            "Space or 1-9 to toggle options · Enter to continue.",
+            "effects",
+        )
+        .odd_second(matches!(keys[cursor], EffectKey::PulseColon));
 
-        render_screen(ctx, &meta, state, |out, accent| {
-            for (i, (label, hint, on)) in items.iter().enumerate() {
+        render_screen(ctx, &meta, state, |out, accent, color| {
+            for (i, &(label, hint, on)) in items.iter().enumerate() {
                 let active = i == cursor;
                 let ptr = if active {
-                    format!("{}❯{}", ctx.color.fg(accent), ctx.color.reset())
+                    format!("{}❯{}", color.fg(accent), color.reset())
                 } else {
                     " ".to_string()
                 };
-                let mark = if *on {
-                    format!("{}[✓]{}", ctx.color.fg(accent), ctx.color.reset())
+                let mark = if on {
+                    format!("{}[✓]{}", color.fg(accent), color.reset())
                 } else {
-                    format!("{}[ ]{}", ctx.color.dim(), ctx.color.reset())
+                    format!("{}[ ]{}", color.dim(), color.reset())
                 };
-                let style = if active { ctx.color.bold() } else { "" };
+                let style = if active { color.bold() } else { "" };
                 let _ = writeln!(
                     out,
                     "  {ptr} {}{}{} {mark} {style}{label}{}  {}{hint}{}",
-                    ctx.color.dim(),
+                    color.dim(),
                     i + 1,
-                    ctx.color.reset(),
-                    ctx.color.reset(),
-                    ctx.color.dim(),
-                    ctx.color.reset(),
+                    color.reset(),
+                    color.reset(),
+                    color.dim(),
+                    color.reset(),
                 );
             }
             let _ = write!(
                 out,
                 "\n  {}↑/↓ move · Space/1-{} toggle · Enter continue · b back · r restart · q quit{}\n",
-                ctx.color.dim(),
+                color.dim(),
                 items.len(),
-                ctx.color.reset()
+                color.reset()
             );
         })?;
 
@@ -1410,17 +1469,11 @@ fn step_timeout(
         ("30 minutes", 1800, "1800 seconds"),
     ];
     let matched = PRESETS.iter().position(|&(_, s, _)| s == state.timeout);
-    let mut cursor = matched.unwrap_or(PRESETS.len());
+    let cursor = matched.unwrap_or(PRESETS.len());
     let mut options: Vec<SelectOption> = PRESETS
         .iter()
         .enumerate()
-        .map(|(i, &(label, _, desc))| {
-            SelectOption::new(label, desc).with_badge(if matched == Some(i) {
-                "current"
-            } else {
-                ""
-            })
-        })
+        .map(|(i, &(label, _, desc))| SelectOption::new(label, desc).current_if(matched == Some(i)))
         .collect();
     options.push(
         SelectOption::new(
@@ -1431,41 +1484,45 @@ fn step_timeout(
             },
             "Enter seconds of inactivity",
         )
-        .with_badge(if matched.is_none() { "current" } else { "" }),
+        .current_if(matched.is_none()),
     );
 
-    let meta = ScreenMeta {
-        step_num: num,
-        total_steps: total,
-        title: "Start the screensaver after how long idle?",
-        subtitle: "Used by `waysaver daemon`. Set your lock timer longer if you also lock.",
-        preview_label: "timeout",
-        preview_night: false,
-        preview_odd_second: false,
-        extra_chrome_rows: 0,
-    };
-
-    loop {
-        match run_select(ctx, &meta, &options, &mut cursor, |_| state.clone())? {
-            SelectOutcome::Picked(i) if i < PRESETS.len() => {
-                state.timeout = PRESETS[i].1;
-                return Ok(StepResult::Next);
-            }
-            SelectOutcome::Picked(_) => {
-                if let Some(secs) = prompt_validated(
-                    ctx,
-                    "Idle timeout in seconds (Enter to go back): ",
-                    parse_custom_timeout,
-                )? {
-                    state.timeout = secs;
-                    return Ok(StepResult::Next);
-                }
-            }
-            SelectOutcome::Back => return Ok(StepResult::Back),
-            SelectOutcome::Restart => return Ok(StepResult::Restart),
-            SelectOutcome::Quit => return Ok(StepResult::Quit),
+    let meta = ScreenMeta::new(
+        num,
+        total,
+        "Start the screensaver after how long idle?",
+        "Used by `waysaver daemon`. Set your lock timer longer if you also lock.",
+        "timeout",
+    );
+    let base = state.clone();
+    match run_preset_step(
+        ctx,
+        &meta,
+        &options,
+        cursor,
+        "Idle timeout in seconds (Enter to go back): ",
+        parse_custom_timeout,
+        |_| base.clone(),
+    )? {
+        PresetOutcome::Preset(i) => {
+            state.timeout = PRESETS[i].1;
+            Ok(StepResult::Next)
         }
+        PresetOutcome::Custom(secs) => {
+            state.timeout = secs;
+            Ok(StepResult::Next)
+        }
+        PresetOutcome::Nav(res) => Ok(res),
     }
+}
+
+#[derive(Clone, Copy)]
+enum ReviewAction {
+    Save,
+    Preview,
+    Back,
+    Restart,
+    Quit,
 }
 
 fn step_review(
@@ -1474,7 +1531,6 @@ fn step_review(
     num: usize,
     total: usize,
 ) -> Result<StepResult> {
-    let can_preview = ctx.allow_preview && ctx.wayland_available;
     let mut actions: Vec<(&str, &str, ReviewAction)> = vec![(
         "Save configuration",
         if ctx.config_existed {
@@ -1484,41 +1540,40 @@ fn step_review(
         },
         ReviewAction::Save,
     )];
-    if can_preview {
+    if ctx.allow_preview && ctx.wayland_available {
         actions.push((
             "Preview full-screen now",
             "Opens waysaver on your monitor (press any key to return)",
             ReviewAction::Preview,
         ));
     }
-    actions.push(("Go back and tweak", "Return to the previous step", ReviewAction::Back));
-    actions.push(("Start over", "Reset wizard choices and begin at step 1", ReviewAction::Restart));
-    actions.push(("Quit without saving", "Exit and leave files unchanged", ReviewAction::Quit));
+    actions.extend([
+        ("Go back and tweak", "Return to the previous step", ReviewAction::Back),
+        ("Start over", "Reset wizard choices and begin at step 1", ReviewAction::Restart),
+        ("Quit without saving", "Exit and leave files unchanged", ReviewAction::Quit),
+    ]);
 
-    let mut cursor = 0usize;
     let summary_lines = build_summary_lines(state, &ctx.config_path);
+    let meta = ScreenMeta::new(
+        num,
+        total,
+        "Review your setup",
+        "Everything is ready to save.",
+        "final preview",
+    )
+    .extra_chrome(summary_lines.len() + 1);
+    let mut cursor = 0usize;
 
     loop {
-        let meta = ScreenMeta {
-            step_num: num,
-            total_steps: total,
-            title: "Review your setup",
-            subtitle: "Everything is ready to save.",
-            preview_label: "final preview",
-            preview_night: false,
-            preview_odd_second: false,
-            extra_chrome_rows: summary_lines.len() + 1,
-        };
-
-        render_screen(ctx, &meta, state, |out, accent| {
+        render_screen(ctx, &meta, state, |out, accent, color| {
             for line in &summary_lines {
-                let _ = writeln!(out, "  {}{line}{}", ctx.color.dim(), ctx.color.reset());
+                let _ = writeln!(out, "  {}{line}{}", color.dim(), color.reset());
             }
             out.push('\n');
             for (i, &(label, hint, _)) in actions.iter().enumerate() {
                 draw_option_row(
                     out,
-                    ctx.color,
+                    color,
                     accent,
                     i,
                     i == cursor,
@@ -1528,9 +1583,9 @@ fn step_review(
             let _ = write!(
                 out,
                 "\n  {}↑/↓ move · 1-{} jump · Enter select · b back · r restart · q quit{}\n",
-                ctx.color.dim(),
+                color.dim(),
                 actions.len(),
-                ctx.color.reset()
+                color.reset()
             );
         })?;
 
@@ -1558,8 +1613,7 @@ fn step_review(
             ReviewAction::Save => return Ok(StepResult::Save),
             ReviewAction::Preview => {
                 let style = state.to_style(&ctx.lang);
-                let res = ctx.term.with_normal_screen(|| saver::run(style));
-                if let Err(e) = res {
+                if let Err(e) = ctx.term.with_normal_screen(|| saver::run(style)) {
                     ctx.notice = Some(format!("Full-screen preview failed: {e:#}"));
                 }
             }
@@ -1568,15 +1622,6 @@ fn step_review(
             ReviewAction::Quit => return Ok(StepResult::Quit),
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum ReviewAction {
-    Save,
-    Preview,
-    Back,
-    Restart,
-    Quit,
 }
 
 enum SystemdStatus {
@@ -1591,16 +1636,13 @@ fn step_systemd(ctx: &mut WizardCtx, state: &WizardState) -> Result<SystemdStatu
     if !command_exists("systemctl") {
         return Ok(SystemdStatus::Unavailable);
     }
-    let unit_path = match systemd_unit_path() {
-        Some(p) => p,
-        None => return Ok(SystemdStatus::Unavailable),
+    let Some(unit_path) = systemd_unit_path() else {
+        return Ok(SystemdStatus::Unavailable);
     };
     let exe = env::current_exe().context("resolving waysaver executable path")?;
-    let unit_exists = unit_path.exists();
-
     let options = vec![
         SelectOption::new(
-            if unit_exists {
+            if unit_path.exists() {
                 "Update & restart waysaver.service"
             } else {
                 "Enable & start waysaver.service"
@@ -1614,18 +1656,14 @@ fn step_systemd(ctx: &mut WizardCtx, state: &WizardState) -> Result<SystemdStatu
         ),
         SelectOption::new("Skip systemd setup", "Manage waysaver daemon yourself"),
     ];
+    let meta = ScreenMeta::new(
+        1,
+        1,
+        "Config saved! Set up the systemd user service?",
+        "Runs `waysaver daemon` automatically when you log in.",
+        "saved",
+    );
     let mut cursor = 0usize;
-    let meta = ScreenMeta {
-        step_num: 1,
-        total_steps: 1,
-        title: "Config saved! Set up the systemd user service?",
-        subtitle: "Runs `waysaver daemon` automatically when you log in.",
-        preview_label: "saved",
-        preview_night: false,
-        preview_odd_second: false,
-        extra_chrome_rows: 0,
-    };
-
     let choice = loop {
         match run_select(ctx, &meta, &options, &mut cursor, |_| state.clone())? {
             SelectOutcome::Picked(i) => break i,
@@ -1633,7 +1671,6 @@ fn step_systemd(ctx: &mut WizardCtx, state: &WizardState) -> Result<SystemdStatu
             SelectOutcome::Restart => continue,
         }
     };
-
     if choice == 2 {
         return Ok(SystemdStatus::Skipped);
     }
@@ -1648,7 +1685,6 @@ fn step_systemd(ctx: &mut WizardCtx, state: &WizardState) -> Result<SystemdStatu
     if choice == 1 {
         return Ok(SystemdStatus::UnitWrittenOnly(unit_path));
     }
-
     match enable_and_restart_service() {
         Ok(()) => Ok(SystemdStatus::EnabledAndStarted(unit_path)),
         Err(msg) => Ok(SystemdStatus::Failed(unit_path, msg)),
@@ -1681,19 +1717,14 @@ fn enable_and_restart_service() -> std::result::Result<(), String> {
 }
 
 fn systemd_unit_path() -> Option<PathBuf> {
-    let config_root = env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-        env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config"))
-    })?;
-    Some(config_root.join("systemd/user/waysaver.service"))
+    config::default_path()
+        .and_then(|p| p.parent().and_then(Path::parent).map(Path::to_path_buf))
+        .map(|root| root.join("systemd/user/waysaver.service"))
 }
 
-/// Format a systemd user unit executing `exe daemon`, escaping systemd specifiers and quotes.
 fn systemd_unit_content(exe: &Path) -> String {
-    let raw = exe.to_string_lossy();
-    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%");
+    let escaped =
+        exe.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%");
     format!(
         "\
 [Unit]
@@ -1714,11 +1745,8 @@ WantedBy=graphical-session.target
 }
 
 fn command_exists(name: &str) -> bool {
-    let Some(path) = env::var_os("PATH") else { return false };
-    env::split_paths(&path).any(|dir| {
-        let candidate = dir.join(name);
-        candidate.is_file()
-    })
+    env::var_os("PATH")
+        .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(name).is_file()))
 }
 
 fn run_select(
@@ -1733,16 +1761,16 @@ fn run_select(
     }
     loop {
         let preview_state = preview_fn(*cursor);
-        render_screen(ctx, meta, &preview_state, |out, accent| {
+        render_screen(ctx, meta, &preview_state, |out, accent, color| {
             for (i, opt) in options.iter().enumerate() {
-                draw_option_row(out, ctx.color, accent, i, i == *cursor, opt);
+                draw_option_row(out, color, accent, i, i == *cursor, opt);
             }
             let _ = write!(
                 out,
                 "\n  {}↑/↓ move · 1-{} jump · Enter select · b back · r restart · q quit{}\n",
-                ctx.color.dim(),
+                color.dim(),
                 options.len(),
-                ctx.color.reset()
+                color.reset()
             );
         })?;
 
@@ -1778,17 +1806,14 @@ fn draw_option_row(
         format!("{}( ){}", color.dim(), color.reset())
     };
     let swatch = match opt.swatch {
-        Some(rgb) if color != ColorMode::Plain => {
-            format!(" {}██{} ", color.fg(rgb), color.reset())
-        }
+        Some(rgb) if color != ColorMode::Plain => format!(" {}██{} ", color.fg(rgb), color.reset()),
         _ => " ".to_string(),
     };
     let label_style = if active { color.bold() } else { "" };
-    let badge = match opt.badge {
-        Some(b) if !b.is_empty() => {
-            format!(" {}[{b}]{}", color.fg(accent), color.reset())
-        }
-        _ => String::new(),
+    let badge = if opt.badge.is_empty() {
+        String::new()
+    } else {
+        format!(" {}[{}]{}", color.fg(accent), opt.badge, color.reset())
     };
     let hint = if opt.hint.is_empty() {
         String::new()
@@ -1832,57 +1857,54 @@ fn prompt_validated<T>(
 }
 
 fn render_screen(
-    ctx: &WizardCtx,
+    ctx: &mut WizardCtx,
     meta: &ScreenMeta<'_>,
     preview_state: &WizardState,
-    body: impl FnOnce(&mut String, [u8; 3]),
+    body: impl FnOnce(&mut String, [u8; 3], ColorMode),
 ) -> Result<()> {
     let (rows, cols) = ctx.term.size();
+    let color = ctx.color;
     let accent = ui_accent(preview_state.color);
     let mut out = String::with_capacity(8192);
+    if ctx.preview_mode == PreviewMode::Kitty {
+        out.push_str(KITTY_DELETE_SEQ);
+    }
     out.push_str("\x1b[H\x1b[2J");
 
-    // Header + progress bar
     let bar_w = 24usize.min(cols.saturating_sub(28)).max(8);
     let filled = (meta.step_num * bar_w) / meta.total_steps.max(1);
-    let bar_filled: String = "━".repeat(filled);
-    let bar_empty: String = "─".repeat(bar_w.saturating_sub(filled));
     let _ = write!(
         out,
-        "\n  {}{}waysaver setup{}   {}Step {} of {}{}   {}{}{}{}{}{}\n",
-        ctx.color.bold(),
-        ctx.color.fg(accent),
-        ctx.color.reset(),
-        ctx.color.dim(),
+        "\n  {}{}waysaver setup{}   {}Step {} of {}{}   {}{}{}{}{}{}\n\n",
+        color.bold(),
+        color.fg(accent),
+        color.reset(),
+        color.dim(),
         meta.step_num,
         meta.total_steps,
-        ctx.color.reset(),
-        ctx.color.fg(accent),
-        bar_filled,
-        ctx.color.reset(),
-        ctx.color.dim(),
-        bar_empty,
-        ctx.color.reset(),
+        color.reset(),
+        color.fg(accent),
+        "━".repeat(filled),
+        color.reset(),
+        color.dim(),
+        "─".repeat(bar_w.saturating_sub(filled)),
+        color.reset(),
     );
-    out.push('\n');
 
     if let Some(warn) = &ctx.config_warning {
-        let _ =
-            write!(out, "  {}! {warn}{}\n\n", ctx.color.fg([0xff, 0xb0, 0x00]), ctx.color.reset());
+        let _ = write!(out, "  {}! {warn}{}\n\n", color.fg([0xff, 0xb0, 0x00]), color.reset());
     }
     if let Some(note) = &ctx.notice {
-        let _ = write!(out, "  {}{note}{}\n\n", ctx.color.fg(accent), ctx.color.reset());
+        let _ = write!(out, "  {}{note}{}\n\n", color.fg(accent), color.reset());
     }
 
-    // Live clock preview box
     render_preview_box(&mut out, ctx, preview_state, meta, rows, cols);
     out.push('\n');
 
-    // Question heading
-    let _ = writeln!(out, "  {}{}{}", ctx.color.bold(), meta.title, ctx.color.reset());
-    let _ = write!(out, "  {}{}{}\n\n", ctx.color.dim(), meta.subtitle, ctx.color.reset());
+    let _ = writeln!(out, "  {}{}{}", color.bold(), meta.title, color.reset());
+    let _ = write!(out, "  {}{}{}\n\n", color.dim(), meta.subtitle, color.reset());
 
-    body(&mut out, accent);
+    body(&mut out, accent, color);
 
     let mut stdout = io::stdout();
     stdout.write_all(out.as_bytes())?;
@@ -1892,12 +1914,13 @@ fn render_screen(
 
 fn render_preview_box(
     out: &mut String,
-    ctx: &WizardCtx,
+    ctx: &mut WizardCtx,
     state: &WizardState,
     meta: &ScreenMeta<'_>,
     rows: usize,
     cols: usize,
 ) {
+    let color = ctx.color;
     let sec = if meta.preview_odd_second { SAMPLE_SEC_ODD } else { SAMPLE_SEC_EVEN };
     let when = if meta.preview_night && state.night_dim.is_some() {
         let start = state.night_hours.start_min;
@@ -1927,93 +1950,245 @@ fn render_preview_box(
 
     let extra_footer = usize::from(state.date) + usize::from(state.battery);
     let reserved = 17 + extra_footer + meta.extra_chrome_rows;
-    let avail_img_rows = rows.saturating_sub(reserved).min(9);
+    let img_rows = rows.saturating_sub(reserved).min(9);
 
-    // On very compact terminals, skip the half-block bitmap so prompts remain clean.
-    if cols < 48 || avail_img_rows < 4 {
-        let _ = writeln!(out, "  {}[preview:{title}]{}", ctx.color.dim(), ctx.color.reset());
+    if cols < 48 || img_rows < 4 {
+        let _ = writeln!(out, "  {}[preview:{title}]{}", color.dim(), color.reset());
         return;
     }
 
-    let pix_h = (avail_img_rows * 2).min(18) as u32;
-    let pix_w = ((pix_h as usize) * 4).clamp(44, 64).min(cols.saturating_sub(6)) as u32;
-    let inner_w = pix_w as usize;
-
+    let inner_w = (img_rows * 8).clamp(44, 64).min(cols.saturating_sub(6));
     let top_dash = inner_w.saturating_sub(title.chars().count() + 1);
     let _ = writeln!(
         out,
         "  {}╭─{}{}{}{}╮{}",
-        ctx.color.dim(),
-        ctx.color.reset(),
+        color.dim(),
+        color.reset(),
         title,
-        ctx.color.dim(),
+        color.dim(),
         "─".repeat(top_dash),
-        ctx.color.reset(),
+        color.reset(),
     );
 
     let effective_mult = match (meta.preview_night, state.night_dim) {
         (true, Some(nd)) => state.brightness * nd,
         _ => state.brightness,
     };
-    let mut preview_style = state.to_style(&ctx.lang);
-    preview_style.drift = false;
-    preview_style.date_format = None;
-    preview_style.show_battery = false;
-    let pm = render_cropped_preview(&when, &preview_style, pix_w, pix_h, effective_mult);
+    let bg_code = color.bg(state.background);
+    let lang = ctx.lang.clone();
+    let mode = ctx.preview_mode;
+    let key = PreviewCacheKey::from_state(state, meta, inner_w, img_rows, mode);
+    let rendered = ctx.preview_cache.get_or_render(key, || {
+        let mut preview_style = state.to_style(&lang);
+        preview_style.drift = false;
+        preview_style.date_format = None;
+        preview_style.show_battery = false;
 
-    let bg_code = ctx.color.bg(state.background);
-    let plain_peak = color_delta_lum(state.color, state.background).max(1);
-    for y in (0..pix_h).step_by(2) {
-        let _ = write!(out, "  {}│{}", ctx.color.dim(), ctx.color.reset());
-        render_half_block_row(out, &pm, y, ctx.color, state.background, plain_peak);
-        let _ = writeln!(out, "{}│{}", ctx.color.dim(), ctx.color.reset());
-    }
+        if mode == PreviewMode::Kitty {
+            let (pw, ph) = (((inner_w * 10) as u32).min(640), ((img_rows * 20) as u32).min(200));
+            let pm = render_cropped_preview(&when, &preview_style, pw, ph, effective_mult, true);
+            if let Ok(png) = pm.encode_png() {
+                return build_kitty_preview_body(&png, inner_w, img_rows, color, &bg_code);
+            }
+        }
+        let (pw, ph) = ((inner_w * 2) as u32, (img_rows * 4) as u32);
+        let pm = render_cropped_preview(&when, &preview_style, pw, ph, effective_mult, false);
+        build_braille_preview_body(&pm, inner_w, color, state.background, &bg_code, effective_mult)
+    });
+    out.push_str(rendered);
 
     let label_rgb = blend_rgb(state.background, state.color, effective_mult * 0.72);
     if state.date {
         let date_text = locale::format_date(&when, &state.date_format, &ctx.lang);
-        draw_centered_preview_line(out, &date_text, inner_w, label_rgb, ctx.color, &bg_code);
+        draw_centered_preview_line(out, &date_text, inner_w, label_rgb, color, &bg_code);
     }
     if state.battery {
         let bat_text = ctx.detected_battery.as_deref().unwrap_or(SAMPLE_BATTERY_LABEL);
         let bat_rgb = blend_rgb(state.background, state.color, effective_mult * 0.55);
-        draw_centered_preview_line(out, bat_text, inner_w, bat_rgb, ctx.color, &bg_code);
+        draw_centered_preview_line(out, bat_text, inner_w, bat_rgb, color, &bg_code);
     }
 
-    let _ = writeln!(out, "  {}╰{}╯{}", ctx.color.dim(), "─".repeat(inner_w), ctx.color.reset());
+    let _ = writeln!(out, "  {}╰{}╯{}", color.dim(), "─".repeat(inner_w), color.reset());
 }
 
-fn color_delta_lum(a: [u8; 3], b: [u8; 3]) -> u32 {
-    let dr = a[0].abs_diff(b[0]) as u32;
-    let dg = a[1].abs_diff(b[1]) as u32;
-    let db = a[2].abs_diff(b[2]) as u32;
-    (dr * 3 + dg * 6 + db) / 10
+fn build_kitty_preview_body(
+    png: &[u8],
+    inner_w: usize,
+    img_rows: usize,
+    color: ColorMode,
+    bg_code: &str,
+) -> String {
+    let b64 = base64_encode(png);
+    let mut out = String::with_capacity(b64.len() + 512);
+    let filler = " ".repeat(inner_w);
+    for _ in 0..img_rows {
+        let _ = writeln!(
+            out,
+            "  {}│{}{bg_code}{filler}{}{}│{}",
+            color.dim(),
+            color.reset(),
+            color.reset(),
+            color.dim(),
+            color.reset(),
+        );
+    }
+    // Save cursor right below the frame rows, jump into the top-left interior cell,
+    // place the image, and restore cursor so borders stay aligned even if C=1 is ignored.
+    let _ = write!(out, "\x1b7\x1b[{img_rows}A\x1b[4G");
+    append_kitty_chunks(&mut out, &b64, inner_w, img_rows);
+    out.push_str("\x1b8");
+    out
 }
 
-/// Render `clock::render_frame` at high resolution, crop tightly around the visible
-/// clock face/seconds/AM-PM glyphs, and box-average into a `w × h` preview bitmap.
+fn append_kitty_chunks(out: &mut String, b64: &str, cols: usize, rows: usize) {
+    let bytes = b64.as_bytes();
+    let chunks: Vec<&str> = bytes
+        .chunks(KITTY_CHUNK_LEN)
+        .map(|c| std::str::from_utf8(c).expect("base64 is valid ASCII"))
+        .collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let more = usize::from(idx + 1 < chunks.len());
+        if idx == 0 {
+            let _ = write!(
+                out,
+                "\x1b_Ga=T,f=100,t=d,i={KITTY_IMAGE_ID},c={cols},r={rows},C=1,q=2,m={more};{chunk}\x1b\\"
+            );
+        } else {
+            let _ = write!(out, "\x1b_Gm={more};{chunk}\x1b\\");
+        }
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | input[i + 2] as u32;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn build_braille_preview_body(
+    pm: &Pixmap,
+    inner_w: usize,
+    color: ColorMode,
+    bg: [u8; 3],
+    bg_code: &str,
+    effective_mult: f32,
+) -> String {
+    let mut out = String::with_capacity(inner_w * (pm.height() as usize / 4) * 8);
+    // Keep threshold proportional to brightness so dimmed previews remain legible.
+    let thresh = ((18.0 * effective_mult).round() as u32).max(3);
+    for y in (0..pm.height()).step_by(4) {
+        let _ = write!(out, "  {}│{}{bg_code}", color.dim(), color.reset());
+        render_braille_row(&mut out, pm, y, color, bg, thresh);
+        let _ = writeln!(out, "{}{}│{}", color.reset(), color.dim(), color.reset());
+    }
+    out
+}
+
+fn render_braille_row(
+    out: &mut String,
+    pm: &Pixmap,
+    y0: u32,
+    color: ColorMode,
+    bg: [u8; 3],
+    thresh: u32,
+) {
+    // Unicode Braille dot bits: left col (0x01, 0x02, 0x04, 0x40), right col (0x08, 0x10, 0x20, 0x80).
+    const DOTS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+    let (w, h) = (pm.width(), pm.height());
+    let data = pm.data();
+    let mut prev_fg: Option<[u8; 3]> = None;
+
+    for x0 in (0..w).step_by(2) {
+        let mut mask = 0u8;
+        let mut sum = [0u32; 3];
+        let mut count = 0u32;
+        for (dx, col_bits) in DOTS.iter().enumerate() {
+            let x = x0 + dx as u32;
+            if x >= w {
+                continue;
+            }
+            for (dy, &bit) in col_bits.iter().enumerate() {
+                let y = y0 + dy as u32;
+                if y >= h {
+                    continue;
+                }
+                let i = ((y * w + x) * 4) as usize;
+                let rgb = [data[i], data[i + 1], data[i + 2]];
+                let delta =
+                    rgb[0].abs_diff(bg[0]).max(rgb[1].abs_diff(bg[1])).max(rgb[2].abs_diff(bg[2]))
+                        as u32;
+                if delta > thresh {
+                    mask |= bit;
+                    sum[0] += rgb[0] as u32;
+                    sum[1] += rgb[1] as u32;
+                    sum[2] += rgb[2] as u32;
+                    count += 1;
+                }
+            }
+        }
+        if mask == 0 {
+            out.push(' ');
+            continue;
+        }
+        if color != ColorMode::Plain {
+            let fg = [(sum[0] / count) as u8, (sum[1] / count) as u8, (sum[2] / count) as u8];
+            if prev_fg != Some(fg) {
+                out.push_str(&color.fg(fg));
+                prev_fg = Some(fg);
+            }
+        }
+        out.push(char::from_u32(0x2800 + mask as u32).unwrap_or(' '));
+    }
+}
+
+/// Render `clock::render_frame` at high resolution, crop tightly around the lit
+/// clock glyphs/seconds/AM-PM label, and resample cleanly into `w × h`.
 fn render_cropped_preview(
     when: &DateTime<Local>,
     style: &ClockStyle,
     w: u32,
     h: u32,
     effective_mult: f32,
+    high_dpi: bool,
 ) -> Pixmap {
-    let (hi_w, hi_h) = (260u32, 130u32);
+    let (hi_w, hi_h) = if high_dpi { (960u32, 480u32) } else { (320u32, 160u32) };
     let mut hi = Pixmap::new(hi_w, hi_h).expect("valid preview pixmap");
     clock::render_frame(&mut hi, *when, style, 1.0, None);
     let hi_data = hi.data();
     let bg = style.background;
 
-    // Scale crop threshold with brightness so low night-dim previews still zoom cleanly.
     let thresh = ((14.0 * effective_mult).round() as u8).max(2);
-    let mut min_x = hi_w;
-    let mut min_y = hi_h;
-    let mut max_x = 0u32;
-    let mut max_y = 0u32;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (hi_w, hi_h, 0u32, 0u32);
     for y in 0..hi_h {
+        let row_off = (y * hi_w * 4) as usize;
         for x in 0..hi_w {
-            let i = ((y * hi_w + x) * 4) as usize;
+            let i = row_off + (x * 4) as usize;
             let delta = hi_data[i]
                 .abs_diff(bg[0])
                 .max(hi_data[i + 1].abs_diff(bg[1]))
@@ -2030,8 +2205,8 @@ fn render_cropped_preview(
     let (cx0, cy0, cx1, cy1) = if min_x <= max_x && min_y <= max_y {
         let bw = (max_x - min_x + 1) as f32;
         let bh = (max_y - min_y + 1) as f32;
-        let pad_x = (bw * 0.07).max(4.0) as u32;
-        let pad_y = (bh * 0.14).max(4.0) as u32;
+        let pad_x = (bw * 0.06).max(6.0) as u32;
+        let pad_y = (bh * 0.14).max(6.0) as u32;
         (
             min_x.saturating_sub(pad_x),
             min_y.saturating_sub(pad_y),
@@ -2044,94 +2219,55 @@ fn render_cropped_preview(
 
     let crop_w = (cx1 - cx0).max(1) as f32;
     let crop_h = (cy1 - cy0).max(1) as f32;
-    let avail_w = w.saturating_sub(4).max(1) as f32;
-    let avail_h = h.max(1) as f32;
+    let pad_out_x = if high_dpi { 16.0 } else { 4.0 };
+    let pad_out_y = if high_dpi { 8.0 } else { 0.0 };
+    let avail_w = (w as f32 - pad_out_x).max(1.0);
+    let avail_h = (h as f32 - pad_out_y).max(1.0);
     let scale = (avail_w / crop_w).min(avail_h / crop_h);
     let draw_w = crop_w * scale;
     let draw_h = crop_h * scale;
     let off_x = (w as f32 - draw_w) / 2.0;
     let off_y = (h as f32 - draw_h) / 2.0;
 
-    let mut out = Pixmap::new(w, h).expect("valid downsampled pixmap");
+    let mut out = Pixmap::new(w, h).expect("valid preview output pixmap");
     let out_data = out.data_mut();
     for y in 0..h {
+        let fy = (y as f32 + 0.5 - off_y) / scale + cy0 as f32 - 0.5;
         for x in 0..w {
+            let fx = (x as f32 + 0.5 - off_x) / scale + cx0 as f32 - 0.5;
             let o = ((y * w + x) * 4) as usize;
-            let fx0 = x as f32 - off_x;
-            let fy0 = y as f32 - off_y;
-            if fx0 + 1.0 <= 0.0 || fy0 + 1.0 <= 0.0 || fx0 >= draw_w || fy0 >= draw_h {
-                out_data[o] = bg[0];
-                out_data[o + 1] = bg[1];
-                out_data[o + 2] = bg[2];
-                out_data[o + 3] = 255;
+            if fx < cx0 as f32 - 0.5
+                || fy < cy0 as f32 - 0.5
+                || fx > cx1 as f32 - 0.5
+                || fy > cy1 as f32 - 0.5
+            {
+                out_data[o..o + 4].copy_from_slice(&[bg[0], bg[1], bg[2], 255]);
                 continue;
             }
-            let sx0 = (cx0 as f32 + (fx0.max(0.0) / scale)).floor() as u32;
-            let sx1 = ((cx0 as f32 + ((fx0 + 1.0).min(draw_w) / scale)).ceil() as u32)
-                .clamp(sx0 + 1, hi_w);
-            let sy0 = (cy0 as f32 + (fy0.max(0.0) / scale)).floor() as u32;
-            let sy1 = ((cy0 as f32 + ((fy0 + 1.0).min(draw_h) / scale)).ceil() as u32)
-                .clamp(sy0 + 1, hi_h);
-            let mut sum = [0u32; 3];
-            let mut count = 0u32;
-            for sy in sy0..sy1 {
-                for sx in sx0..sx1 {
-                    let i = ((sy * hi_w + sx) * 4) as usize;
-                    sum[0] += hi_data[i] as u32;
-                    sum[1] += hi_data[i + 1] as u32;
-                    sum[2] += hi_data[i + 2] as u32;
-                    count += 1;
-                }
-            }
-            out_data[o] = (sum[0] / count) as u8;
-            out_data[o + 1] = (sum[1] / count) as u8;
-            out_data[o + 2] = (sum[2] / count) as u8;
-            out_data[o + 3] = 255;
+            let px = sample_bilinear(hi_data, hi_w, hi_h, fx, fy);
+            out_data[o..o + 4].copy_from_slice(&[px[0], px[1], px[2], 255]);
         }
     }
     out
 }
 
-fn render_half_block_row(
-    out: &mut String,
-    pm: &Pixmap,
-    y: u32,
-    color: ColorMode,
-    bg: [u8; 3],
-    plain_peak: u32,
-) {
-    let w = pm.width();
-    let data = pm.data();
-    let px = |x: u32, yy: u32| -> [u8; 3] {
-        let i = ((yy * w + x) * 4) as usize;
-        [data[i], data[i + 1], data[i + 2]]
-    };
+fn sample_bilinear(data: &[u8], w: u32, h: u32, fx: f32, fy: f32) -> [u8; 3] {
+    let x = fx.clamp(0.0, (w - 1) as f32);
+    let y = fy.clamp(0.0, (h - 1) as f32);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = x - x0 as f32;
+    let ty = y - y0 as f32;
 
-    if color == ColorMode::Plain {
-        const RAMP: [char; 5] = [' ', '░', '▒', '▓', '█'];
-        for x in 0..w {
-            let t = px(x, y);
-            let b = px(x, (y + 1).min(pm.height() - 1));
-            let avg = (color_delta_lum(t, bg) + color_delta_lum(b, bg)) / 2;
-            let idx = ((avg * (RAMP.len() as u32 - 1) + plain_peak / 2) / plain_peak)
-                .min(RAMP.len() as u32 - 1) as usize;
-            out.push(RAMP[idx]);
-        }
-        return;
-    }
-
-    let mut prev: Option<([u8; 3], [u8; 3])> = None;
-    for x in 0..w {
-        let top = px(x, y);
-        let bot = px(x, (y + 1).min(pm.height() - 1));
-        if prev != Some((top, bot)) {
-            out.push_str(&color.fg(top));
-            out.push_str(&color.bg(bot));
-            prev = Some((top, bot));
-        }
-        out.push('▀');
-    }
-    out.push_str(color.reset());
+    let idx = |px: u32, py: u32| ((py * w + px) * 4) as usize;
+    let (i00, i10, i01, i11) = (idx(x0, y0), idx(x1, y0), idx(x0, y1), idx(x1, y1));
+    [0, 1, 2].map(|c| {
+        let top = data[i00 + c] as f32 * (1.0 - tx) + data[i10 + c] as f32 * tx;
+        let bot = data[i01 + c] as f32 * (1.0 - tx) + data[i11 + c] as f32 * tx;
+        (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8
+    })
 }
 
 fn draw_centered_preview_line(
@@ -2273,12 +2409,8 @@ fn print_done_summary(
                 "           Run: systemctl --user daemon-reload && systemctl --user enable --now waysaver.service"
             );
         }
-        SystemdStatus::Unavailable => {
-            println!("  Service: systemctl not available (skipped)");
-        }
-        SystemdStatus::Skipped => {
-            println!("  Service: skipped");
-        }
+        SystemdStatus::Unavailable => println!("  Service: systemctl not available (skipped)"),
+        SystemdStatus::Skipped => println!("  Service: skipped"),
     }
     println!("\nTry it now:  {}waysaver show{}", color.bold(), color.reset());
     println!("Reconfigure: {}waysaver setup{}\n", color.bold(), color.reset());
@@ -2317,9 +2449,7 @@ mod tests {
             pulse_colon: true,
             fade: true,
         };
-        let cfg = state.to_config();
-        let toml = cfg.to_toml();
-        let parsed = config::parse(&toml).unwrap();
+        let parsed = config::parse(&state.to_config().to_toml()).unwrap();
         assert_eq!(WizardState::from_config(&parsed), state);
     }
 
@@ -2328,6 +2458,69 @@ mod tests {
         assert_eq!(rgb_to_ansi256([0, 0, 0]), 16);
         assert_eq!(rgb_to_ansi256([255, 255, 255]), 231);
         assert_eq!(rgb_to_ansi256([0xff, 0xb0, 0x00]), 214);
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn kitty_chunks_split_payload_at_4096_bytes() {
+        let mut out = String::new();
+        let payload = "A".repeat(4096 + 12);
+        append_kitty_chunks(&mut out, &payload, 64, 9);
+        assert!(out.starts_with("\x1b_Ga=T,f=100,t=d,i=1,c=64,r=9,C=1,q=2,m=1;"));
+        assert!(out.contains("\x1b\\\x1b_Gm=0;AAAAAAAAAAAA\x1b\\"));
+    }
+
+    #[test]
+    fn braille_preview_renders_high_res_cells() {
+        let state = WizardState::from_config(&Config::default());
+        let when = sample_datetime(SAMPLE_HOUR, SAMPLE_MIN, SAMPLE_SEC_EVEN);
+        let style = state.to_style("en");
+        let pm = render_cropped_preview(&when, &style, 112, 32, 1.0, false);
+
+        let mut plain = String::new();
+        render_braille_row(&mut plain, &pm, 12, ColorMode::Plain, state.background, 18);
+        assert_eq!(plain.chars().count(), 56);
+        assert!(plain.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)));
+
+        let mut ansi = String::new();
+        render_braille_row(&mut ansi, &pm, 12, ColorMode::TrueColor, state.background, 18);
+        assert!(ansi.contains("\x1b[38;2;"));
+    }
+
+    #[test]
+    fn preview_cache_reuses_identical_visual_key() {
+        let state = WizardState::from_config(&Config::default());
+        let meta = ScreenMeta::new(1, 1, "t", "s", "p");
+        let mut cache = PreviewCache::new();
+        let mut calls = 0;
+        let k1 = PreviewCacheKey::from_state(&state, &meta, 64, 9, PreviewMode::Braille);
+        let k2 = PreviewCacheKey::from_state(
+            &WizardState { timeout: 999, drift: false, fade: false, ..state.clone() },
+            &meta,
+            64,
+            9,
+            PreviewMode::Braille,
+        );
+        let _ = cache.get_or_render(k1, || {
+            calls += 1;
+            "cached".to_string()
+        });
+        let got = cache.get_or_render(k2, || {
+            calls += 1;
+            "rebuilt".to_string()
+        });
+        assert_eq!(got, "cached");
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -2344,24 +2537,5 @@ mod tests {
         let unit = systemd_unit_content(Path::new("/opt/my%20dir/waysaver"));
         assert!(unit.contains("ExecStart=\"/opt/my%%20dir/waysaver\" daemon"));
         assert!(unit.contains("ConditionEnvironment=WAYLAND_DISPLAY"));
-    }
-
-    #[test]
-    fn preview_renders_plain_and_truecolor_frames() {
-        let state = WizardState::from_config(&Config::default());
-        let when = sample_datetime(SAMPLE_HOUR, SAMPLE_MIN, SAMPLE_SEC_EVEN);
-        let style = state.to_style("en");
-        let pm = render_cropped_preview(&when, &style, 56, 16, 1.0);
-        let peak = color_delta_lum(state.color, state.background).max(1);
-
-        let mut plain = String::new();
-        render_half_block_row(&mut plain, &pm, 6, ColorMode::Plain, state.background, peak);
-        assert_eq!(plain.chars().count(), 56);
-        assert!(plain.contains('█') || plain.contains('▓'));
-
-        let mut ansi = String::new();
-        render_half_block_row(&mut ansi, &pm, 6, ColorMode::TrueColor, state.background, peak);
-        assert!(ansi.contains('▀'));
-        assert!(ansi.contains("\x1b[38;2;"));
     }
 }

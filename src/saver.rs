@@ -202,9 +202,9 @@ impl Saver {
         self.style.fade && self.fade_factor() < 1.0
     }
 
-    fn battery_label(&mut self) -> Option<String> {
+    fn refresh_battery_cache(&mut self) {
         if !self.style.show_battery {
-            return None;
+            return;
         }
         let stale = match &self.battery_cache {
             Some((at, _)) => at.elapsed() >= BATTERY_REFRESH,
@@ -214,43 +214,38 @@ impl Saver {
             let label = battery::read().map(|b| b.label());
             self.battery_cache = Some((Instant::now(), label));
         }
-        self.battery_cache.as_ref().and_then(|(_, label)| label.clone())
     }
 
     fn draw_all(&mut self) {
         let now = Local::now();
         let fade = self.fade_factor();
-        let bat = self.battery_label();
+        self.refresh_battery_cache();
+        let bat = if self.style.show_battery {
+            self.battery_cache.as_ref().and_then(|(_, label)| label.as_deref())
+        } else {
+            None
+        };
         for s in &mut self.surfaces {
-            draw_surface(s, &self.shm, now, &self.style, fade, bat.as_deref());
+            draw_surface(s, &self.shm, now, &self.style, fade, bat);
         }
     }
 
     fn draw_by_surface(&mut self, wl: &wl_surface::WlSurface) {
         let now = Local::now();
         let fade = self.fade_factor();
-        let bat = self.battery_label();
+        self.refresh_battery_cache();
+        let bat = if self.style.show_battery {
+            self.battery_cache.as_ref().and_then(|(_, label)| label.as_deref())
+        } else {
+            None
+        };
         if let Some(s) = self.surfaces.iter_mut().find(|s| s.layer.wl_surface() == wl) {
-            draw_surface(s, &self.shm, now, &self.style, fade, bat.as_deref());
+            draw_surface(s, &self.shm, now, &self.style, fade, bat);
         }
     }
 
     fn find_surface(&mut self, wl: &wl_surface::WlSurface) -> Option<&mut Surface> {
         self.surfaces.iter_mut().find(|s| s.layer.wl_surface() == wl)
-    }
-
-    fn seat_devices_mut(&mut self, seat: &wl_seat::WlSeat) -> &mut SeatDevices {
-        if let Some(idx) = self.seats.iter().position(|s| &s.seat == seat) {
-            return &mut self.seats[idx];
-        }
-        self.seats.push(SeatDevices {
-            seat: seat.clone(),
-            keyboard: None,
-            pointer: None,
-            pointer_origin: None,
-            touch: None,
-        });
-        self.seats.last_mut().expect("just pushed")
     }
 }
 
@@ -304,14 +299,7 @@ fn draw_surface(
     };
     clock::render_frame(pixmap, now, style, fade, battery);
 
-    // tiny-skia stores premultiplied RGBA; wl_shm Argb8888 is native-endian 0xAARRGGBB.
-    for (dst, src) in canvas.chunks_exact_mut(4).zip(pixmap.data().chunks_exact(4)) {
-        let px = ((src[3] as u32) << 24)
-            | ((src[0] as u32) << 16)
-            | ((src[1] as u32) << 8)
-            | (src[2] as u32);
-        dst.copy_from_slice(&px.to_ne_bytes());
-    }
+    copy_rgba_to_argb8888(pixmap.data(), canvas);
 
     let surface = s.layer.wl_surface();
     surface.set_buffer_scale(scale);
@@ -320,6 +308,16 @@ fn draw_surface(
         return;
     }
     s.layer.commit();
+}
+
+/// Convert premultiplied RGBA (`tiny-skia`) to native-endian `wl_shm::Format::Argb8888`.
+fn copy_rgba_to_argb8888(src: &[u8], dst: &mut [u8]) {
+    for (out, px) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        #[cfg(target_endian = "little")]
+        out.copy_from_slice(&[px[2], px[1], px[0], px[3]]);
+        #[cfg(target_endian = "big")]
+        out.copy_from_slice(&[px[3], px[0], px[1], px[2]]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -472,18 +470,28 @@ impl SeatHandler for Saver {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        let idx = match self.seats.iter().position(|s| s.seat == seat) {
+            Some(i) => i,
+            None => {
+                self.seats.push(SeatDevices {
+                    seat: seat.clone(),
+                    keyboard: None,
+                    pointer: None,
+                    pointer_origin: None,
+                    touch: None,
+                });
+                self.seats.len() - 1
+            }
+        };
         match capability {
-            Capability::Keyboard if self.seat_devices_mut(&seat).keyboard.is_none() => {
-                let kb = self.seat_state.get_keyboard(qh, &seat, None).ok();
-                self.seat_devices_mut(&seat).keyboard = kb;
+            Capability::Keyboard if self.seats[idx].keyboard.is_none() => {
+                self.seats[idx].keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
             }
-            Capability::Pointer if self.seat_devices_mut(&seat).pointer.is_none() => {
-                let ptr = self.seat_state.get_pointer(qh, &seat).ok();
-                self.seat_devices_mut(&seat).pointer = ptr;
+            Capability::Pointer if self.seats[idx].pointer.is_none() => {
+                self.seats[idx].pointer = self.seat_state.get_pointer(qh, &seat).ok();
             }
-            Capability::Touch if self.seat_devices_mut(&seat).touch.is_none() => {
-                let touch = self.seat_state.get_touch(qh, &seat).ok();
-                self.seat_devices_mut(&seat).touch = touch;
+            Capability::Touch if self.seats[idx].touch.is_none() => {
+                self.seats[idx].touch = self.seat_state.get_touch(qh, &seat).ok();
             }
             _ => {}
         }
@@ -739,5 +747,16 @@ mod tests {
         assert!(!exceeded_pointer_threshold((100.0, 100.0), (109.9, 100.0), 10.0));
         assert!(exceeded_pointer_threshold((100.0, 100.0), (110.0, 100.0), 10.0));
         assert!(exceeded_pointer_threshold((100.0, 100.0), (106.0, 108.0), 10.0));
+    }
+
+    #[test]
+    fn converts_rgba_to_argb8888() {
+        let src = [10, 20, 30, 255, 1, 2, 3, 128];
+        let mut dst = [0u8; 8];
+        copy_rgba_to_argb8888(&src, &mut dst);
+        let first = u32::from_ne_bytes(dst[0..4].try_into().unwrap());
+        let second = u32::from_ne_bytes(dst[4..8].try_into().unwrap());
+        assert_eq!(first, 0xff_0a_14_1e);
+        assert_eq!(second, 0x80_01_02_03);
     }
 }
