@@ -1,0 +1,39 @@
+# waysaver configuration
+# Copy to ~/.config/waysaver/config.toml (or $XDG_CONFIG_HOME/waysaver/config.toml).
+# CLI flags always override values set here.
+# All lines are optional — remove or comment out any key to use its built-in default.
+
+# Seconds of inactivity before `waysaver daemon` starts the screensaver.
+timeout = 300
+
+# Colour of digits and text:
+# amber, green, ice, rose, violet, white, or "#rrggbb".
+color = "amber"
+
+# Background colour (pure black is best for OLED displays).
+background = "#000000"
+
+# How to display seconds: "bar", "digits", or "off".
+seconds = "bar"
+
+# Use a 12-hour clock with an AM/PM label.
+twelve_hour = false
+
+# Show the date line under the clock.
+date = true
+
+# strftime pattern for the date line (displayed in upper case).
+date_format = "%A · %-d %B %Y"
+
+# Slowly shift the clock once a minute to help prevent OLED burn-in.
+# Set to false to keep the clock strictly centered.
+drift = true
+
+# Soft glow around lit digits and colon.
+glow = true
+
+# Slightly italicised/slanted digits.
+slant = true
+
+# Dim the colon on odd seconds.
+pulse_colon = true

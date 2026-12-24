@@ -6,6 +6,7 @@
 //!   * `preview` – render one frame to a PNG (no Wayland needed; handy for development)
 
 mod clock;
+mod config;
 mod idle;
 mod saver;
 mod text;
@@ -18,6 +19,7 @@ use clap::{Args, Parser, Subcommand};
 use tiny_skia::Pixmap;
 
 use clock::{ClockStyle, SecondsStyle};
+use config::Config;
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -33,9 +35,9 @@ enum Command {
 
     /// Run in the background and start the screensaver after the system goes idle.
     Daemon {
-        /// Seconds of inactivity before the screensaver starts.
-        #[arg(short, long, default_value_t = 300)]
-        timeout: u64,
+        /// Seconds of inactivity before the screensaver starts (default: 300 or config.toml).
+        #[arg(short, long)]
+        timeout: Option<u64>,
 
         /// Options forwarded to `show`, e.g. `waysaver daemon -- --color ice`.
         #[arg(last = true)]
@@ -59,19 +61,19 @@ enum Command {
     },
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Default)]
 struct StyleArgs {
     /// Colour: amber, green, ice, rose, violet, white, or #rrggbb.
-    #[arg(long, default_value = "amber", value_parser = clock::parse_color)]
-    color: [u8; 3],
+    #[arg(long, value_parser = clock::parse_color)]
+    color: Option<[u8; 3]>,
 
     /// Background colour (black is best for OLED screens).
-    #[arg(long, default_value = "#000000", value_parser = clock::parse_color)]
-    background: [u8; 3],
+    #[arg(long, value_parser = clock::parse_color)]
+    background: Option<[u8; 3]>,
 
     /// How to show seconds.
-    #[arg(long, value_enum, default_value_t = SecondsStyle::Bar)]
-    seconds: SecondsStyle,
+    #[arg(long, value_enum)]
+    seconds: Option<SecondsStyle>,
 
     /// Use a 12-hour clock with an AM/PM label.
     #[arg(long)]
@@ -82,8 +84,8 @@ struct StyleArgs {
     no_date: bool,
 
     /// Date line format (strftime). It is shown in upper case.
-    #[arg(long, default_value = clock::DEFAULT_DATE_FORMAT, value_parser = clock::validate_date_format)]
-    date_format: String,
+    #[arg(long, value_parser = clock::validate_date_format)]
+    date_format: Option<String>,
 
     /// Keep the clock fixed instead of slowly drifting (drifting reduces OLED burn-in).
     #[arg(long)]
@@ -102,18 +104,22 @@ struct StyleArgs {
     steady_colon: bool,
 }
 
-impl From<StyleArgs> for ClockStyle {
-    fn from(a: StyleArgs) -> Self {
+impl StyleArgs {
+    /// Merge CLI overrides on top of `cfg` and built-in defaults.
+    fn resolve(self, cfg: &Config) -> ClockStyle {
+        let defaults = ClockStyle::default();
+        let show_date = !self.no_date && cfg.date.unwrap_or(true);
+        let fmt = self.date_format.or_else(|| cfg.date_format.clone()).or(defaults.date_format);
         ClockStyle {
-            color: a.color,
-            background: a.background,
-            seconds: a.seconds,
-            twelve_hour: a.twelve_hour,
-            drift: !a.no_drift,
-            glow: !a.no_glow,
-            slant: !a.no_slant,
-            pulse_colon: !a.steady_colon,
-            date_format: (!a.no_date).then_some(a.date_format),
+            color: self.color.or(cfg.color).unwrap_or(defaults.color),
+            background: self.background.or(cfg.background).unwrap_or(defaults.background),
+            seconds: self.seconds.or(cfg.seconds).unwrap_or(defaults.seconds),
+            twelve_hour: self.twelve_hour || cfg.twelve_hour.unwrap_or(defaults.twelve_hour),
+            drift: !self.no_drift && cfg.drift.unwrap_or(defaults.drift),
+            glow: !self.no_glow && cfg.glow.unwrap_or(defaults.glow),
+            slant: !self.no_slant && cfg.slant.unwrap_or(defaults.slant),
+            pulse_colon: !self.steady_colon && cfg.pulse_colon.unwrap_or(defaults.pulse_colon),
+            date_format: if show_date { fmt } else { None },
         }
     }
 }
@@ -125,15 +131,18 @@ fn validate_show_args(show_args: &[String]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
-        Command::Show(style) => saver::run(style.into()),
+    let cli = Cli::parse();
+    let cfg = config::load_default()?;
+    match cli.command {
+        Command::Show(style) => saver::run(style.resolve(&cfg)),
         Command::Daemon { timeout, show_args } => {
             validate_show_args(&show_args)?;
-            idle::run(Duration::from_secs(timeout), show_args)
+            let timeout_secs = timeout.or(cfg.timeout).unwrap_or(300);
+            idle::run(Duration::from_secs(timeout_secs), show_args)
         }
         Command::Preview { out, width, height, at, style } => {
             let mut pixmap = Pixmap::new(width, height).context("invalid preview size")?;
-            clock::render(&mut pixmap, at.unwrap_or_else(Local::now), &style.into());
+            clock::render(&mut pixmap, at.unwrap_or_else(Local::now), &style.resolve(&cfg));
             pixmap.save_png(&out).with_context(|| format!("writing {}", out.display()))?;
             println!("wrote {}", out.display());
             Ok(())
@@ -155,5 +164,30 @@ mod tests {
         assert!(validate_show_args(&to_vec(&["--date-format", "%Q"])).is_err());
         assert!(validate_show_args(&to_vec(&["--help"])).is_err());
         assert!(validate_show_args(&to_vec(&["unexpected"])).is_err());
+    }
+
+    #[test]
+    fn cli_overrides_config_values() {
+        let cfg = Config {
+            color: Some([0x7d, 0xd3, 0xfc]),
+            seconds: Some(SecondsStyle::Digits),
+            drift: Some(false),
+            glow: Some(true),
+            date: Some(true),
+            date_format: Some("%Y-%m-%d".to_string()),
+            ..Config::default()
+        };
+        let args = StyleArgs {
+            color: Some([0xff, 0x6b, 0x8b]),
+            no_glow: true,
+            no_date: true,
+            ..StyleArgs::default()
+        };
+        let style = args.resolve(&cfg);
+        assert_eq!(style.color, [0xff, 0x6b, 0x8b]);
+        assert_eq!(style.seconds, SecondsStyle::Digits);
+        assert!(!style.drift);
+        assert!(!style.glow);
+        assert_eq!(style.date_format, None);
     }
 }

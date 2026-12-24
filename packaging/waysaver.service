@@ -5,8 +5,8 @@ After=graphical-session.target
 ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
-# Installed with `cargo install --path .`
-ExecStart=%h/.cargo/bin/waysaver daemon --timeout 300
+# Reads timeout and style defaults from ~/.config/waysaver/config.toml.
+ExecStart=%h/.cargo/bin/waysaver daemon
 Restart=on-failure
 RestartSec=3
 

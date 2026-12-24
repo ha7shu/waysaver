@@ -10,7 +10,7 @@
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
 [![Wayland](https://img.shields.io/badge/Wayland-layer--shell%20%2B%20ext--idle--notify-555555.svg)](#compatibility)
 
-[Features](#features) · [Compatibility](#compatibility) · [Install](#build--install) · [Usage](#usage) · [systemd](#run-at-login-systemd-user-service) · [Locking](#locking) · [Roadmap](#roadmap)
+[Features](#features) · [Compatibility](#compatibility) · [Install](#install) · [Config](#configuration) · [Usage](#usage) · [Locking](#locking) · [Roadmap](#roadmap)
 
 <br>
 
@@ -55,7 +55,7 @@ Requires a compositor implementing both `wlr-layer-shell` and `ext-idle-notify-v
 
 | Compositor | Status |
 |---|---|
-| KDE Plasma 6 (KWin) | Expected to work — primary target, **needs testing on real hardware**. |
+| KDE Plasma 6 (KWin) | **Works** — tested on KDE Plasma 6 (Wayland). |
 | Sway | Tested (headless) during development. |
 | Hyprland, river, niri, labwc | Expected to work (both protocols are supported). |
 | GNOME (Mutter) | **Not supported** — Mutter does not implement `wlr-layer-shell`. |
@@ -64,7 +64,31 @@ Tried it on your compositor? Please open a
 [**Compatibility report**](https://github.com/ha7shu/waysaver/issues/new?template=compatibility-report.yml)
 so this table can be updated.
 
-## Build & install
+## Install
+
+### Prebuilt release (no Rust needed)
+
+Download the latest Linux tarball (`x86_64` or `aarch64`) from the
+[Releases page](https://github.com/ha7shu/waysaver/releases), extract it, and run the
+installer:
+
+```sh
+tar -xzf waysaver-*-linux-gnu.tar.gz
+cd waysaver-*-linux-gnu
+./packaging/install.sh
+```
+
+This installs the binary to `~/.local/bin/waysaver`, creates
+`~/.config/waysaver/config.toml` (if you don't already have one), and enables the
+`systemd` user service so `waysaver daemon` starts automatically at login.
+
+To uninstall later (keeping your config file):
+
+```sh
+./packaging/install.sh --uninstall
+```
+
+### Build from source
 
 Requires **Rust 1.85+** and `libxkbcommon` development headers:
 
@@ -83,7 +107,33 @@ Then clone and install:
 
 ```sh
 git clone https://github.com/ha7shu/waysaver.git && cd waysaver
+./packaging/install.sh        # builds, installs to ~/.local/bin, sets up config + systemd
+```
+
+Or install with Cargo alone (without creating the config or systemd service):
+
+```sh
 cargo install --path .        # installs to ~/.cargo/bin/waysaver
+```
+
+## Configuration
+
+`waysaver` reads optional settings from `~/.config/waysaver/config.toml` (or
+`$XDG_CONFIG_HOME/waysaver/config.toml`). CLI flags always override values in the file.
+See [packaging/config.example.toml](packaging/config.example.toml) for every option:
+
+```toml
+timeout = 300
+color = "amber"
+background = "#000000"
+seconds = "bar"
+twelve_hour = false
+date = true
+date_format = "%A · %-d %B %Y"
+drift = true      # set to false to keep the clock strictly centered
+glow = true
+slant = true
+pulse_colon = true
 ```
 
 ## Usage
@@ -127,6 +177,9 @@ Options after `--` in `waysaver daemon` are validated immediately at startup.
 
 ### Run at login (systemd user service)
 
+`./packaging/install.sh` sets this up automatically. If you installed with `cargo install`
+instead:
+
 ```sh
 mkdir -p ~/.config/systemd/user
 cp packaging/waysaver.service ~/.config/systemd/user/
@@ -134,8 +187,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now waysaver.service
 ```
 
-Edit `ExecStart` in `~/.config/systemd/user/waysaver.service` to adjust `--timeout` or pass
-style options after `--`.
+Edit `~/.config/waysaver/config.toml` to change the timeout or look (then restart the
+service with `systemctl --user restart waysaver.service` if you changed `timeout`).
 
 ## Locking
 
@@ -146,19 +199,23 @@ Locking → "Lock screen automatically after"), or trigger `loginctl lock-sessio
 ## Project layout
 
 ```text
-src/main.rs                CLI (clap): show / daemon / preview + option validation
-src/clock.rs               seven-segment clock renderer (tiny-skia, no Wayland code)
-src/text.rs                vector text outlines from embedded font (ttf-parser)
-src/saver.rs               layer-shell surfaces, shm buffers, input (smithay-client-toolkit)
-src/idle.rs                idle daemon (wayland-client + ext-idle-notify-v1)
-assets/fonts/              Poppins Light + SIL OFL 1.1 license
-packaging/waysaver.service systemd user unit
+src/main.rs                    CLI (clap): show / daemon / preview + option validation
+src/config.rs                  optional ~/.config/waysaver/config.toml parser
+src/clock.rs                   seven-segment clock renderer (tiny-skia, no Wayland code)
+src/text.rs                    vector text outlines from embedded font (ttf-parser)
+src/saver.rs                   layer-shell surfaces, shm buffers, input (smithay-client-toolkit)
+src/idle.rs                    idle daemon (wayland-client + ext-idle-notify-v1)
+assets/fonts/                  Poppins Light + SIL OFL 1.1 license
+packaging/config.example.toml  annotated example configuration
+packaging/install.sh           installer / uninstaller for release tarballs and source
+packaging/waysaver.service     systemd user unit (for cargo install users)
 ```
 
 ## Roadmap
 
-- [ ] Verify and document behaviour on real KDE Plasma 6 setups (multi-monitor, fractional scaling)
-- [ ] Config file (`~/.config/waysaver/config.toml`)
+- [x] Config file (`~/.config/waysaver/config.toml`)
+- [x] Automated Linux release tarballs (GitHub Releases) and installer script
+- [ ] Verify multi-monitor & fractional scaling on KDE Plasma 6 and other compositors
 - [ ] Localised weekday/month names
 - [ ] More clock faces (analog, flip, minimal) behind a small `Face` trait
 - [ ] Smooth fade in/out
