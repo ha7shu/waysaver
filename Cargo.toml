@@ -1,6 +1,6 @@
 [package]
 name = "waysaver"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 description = "A small, native Wayland screensaver and clock (layer-shell + ext-idle-notify)"
