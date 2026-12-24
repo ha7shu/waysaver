@@ -42,9 +42,9 @@ Wayland has no "run any program as a screensaver" hook like X11's XScreenSaver, 
 
 ## Features
 
-- **Crisp vector clock face:** seven-segment display with soft glow, slight slant, pulsing colon, seconds progress bar (or digits), and letter-spaced date line.
-- **No runtime font dependencies:** `JetBrains Mono NL Light` (SIL OFL 1.1) is embedded straight into the binary.
-- **OLED-friendly:** pure black background by default and slow deterministic drift once a minute to help prevent burn-in.
+- **Two vector clock faces:** `seven-seg` (soft glow, slight slant, pulsing colon) and `minimal` (clean large typography), both with optional seconds bar/digits, date line, and battery status.
+- **No runtime font dependencies:** `JetBrains Mono NL Light` (SIL OFL 1.1) is embedded straight into the binary, with localized weekday/month names (`LC_ALL` / `LC_TIME` / `LANG`).
+- **OLED-friendly:** pure black background, smooth fade-in, brightness & automatic night-time dimming, and slow drift once a minute to help prevent burn-in.
 - **Multi-monitor & multi-seat aware:** opens an overlay on every connected output and handles keyboard, pointer, and touch input across seats.
 - **Respects idle inhibitors:** uses `ext-idle-notify-v1`'s standard idle notification so videos and presentations keep it away.
 - **Tiny footprint:** ~2.2 MB stripped release binary with thin LTO.
@@ -122,16 +122,22 @@ See [packaging/config.example.toml](packaging/config.example.toml) for every opt
 
 ```toml
 timeout = 300
+face = "seven-seg"  # or "minimal"
 color = "amber"
 background = "#000000"
+brightness = 1.0
+# night_dim = 0.35
+night_hours = "22:00-07:00"
 seconds = "bar"
 twelve_hour = false
 date = true
 date_format = "%A · %-d %B %Y"
-drift = true      # set to false to keep the clock strictly centered
+battery = false
+drift = true        # set to false to keep the clock strictly centered
 glow = true
 slant = true
 pulse_colon = true
+fade = true
 ```
 
 ## Usage
@@ -149,18 +155,26 @@ waysaver preview --at '2026-12-24 21:47:18' --out clock.png
 
 | Option | Default | Description |
 |---|---|---|
+| `--face <F>` | `seven-seg` | `seven-seg` or `minimal` |
 | `--color <C>` | `amber` | `amber`, `green`, `ice`, `rose`, `violet`, `white`, or `#rrggbb` |
 | `--background <C>` | `#000000` | Background colour (black is best for OLED) |
+| `--brightness <N>` | `1.0` | Overall brightness multiplier (`0.05`–`1.0`) |
+| `--night-dim <N>` | off | Extra brightness multiplier during `--night-hours` |
+| `--night-hours <W>` | `22:00-07:00` | Local night window (`HH:MM-HH:MM`) |
 | `--seconds <S>` | `bar` | `bar`, `digits`, or `off` |
 | `--twelve-hour` | off | 12-hour clock with an AM/PM label |
 | `--no-date` | off | Hide the date line |
 | `--date-format <FMT>` | `%A · %-d %B %Y` | `strftime` pattern, shown in upper case |
+| `--show-battery` | off | Show laptop battery percentage below the date |
 | `--no-drift` | off | Keep the clock fixed instead of drifting |
-| `--no-glow` | off | Turn off the soft glow |
-| `--no-slant` | off | Draw upright digits |
+| `--no-glow` | off | Turn off the soft glow (`seven-seg`) |
+| `--no-slant` | off | Draw upright digits (`seven-seg`) |
 | `--steady-colon` | off | Keep the colon lit instead of pulsing |
+| `--no-fade` | off | Disable fade-in when `show` opens |
 
-Month and weekday names are currently English only.
+Weekday and month names automatically follow `LC_ALL` / `LC_TIME` / `LANG` for 14 European
+languages (including `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `no`/`nb`,
+`fi`, `tr`, `ru`, `uk`), falling back to English otherwise.
 
 ### Other options
 
@@ -198,11 +212,12 @@ Locking → "Lock screen automatically after"), or trigger `loginctl lock-sessio
 
 - [x] Config file (`~/.config/waysaver/config.toml`)
 - [x] Automated Linux release tarballs (GitHub Releases) and installer script
+- [x] Localised weekday/month names (`LC_TIME` for common Latin/Cyrillic locales)
+- [x] Minimal text clock face (`--face minimal`)
+- [x] Smooth fade-in and brightness / night-time dimming
+- [x] Optional laptop battery line (`--show-battery`)
 - [ ] Verify multi-monitor & fractional scaling on KDE Plasma 6 and other compositors
-- [ ] Localised weekday/month names
-- [ ] More clock faces (analog, flip, minimal) behind a small `Face` trait
-- [ ] Smooth fade in/out
-- [ ] Night-time dimming
+- [ ] More clock faces (analog, flip)
 - [ ] `wp-fractional-scale` + `wp-viewporter` for crisp rendering at fractional scales
 - [ ] Packaging: AUR, `.deb`/`.rpm`, crates.io
 

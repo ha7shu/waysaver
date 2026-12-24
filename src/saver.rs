@@ -44,11 +44,19 @@ use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch},
 };
 
-use crate::clock::{self, ClockStyle};
+use crate::{
+    battery,
+    clock::{self, ClockStyle},
+};
 
 /// Ignore input for this long after start-up, so the pointer "entering" the new
 /// surface (or the key release that launched us) doesn't close it immediately.
 const INPUT_GRACE: Duration = Duration::from_millis(600);
+
+/// Duration of the smooth fade-in when `waysaver show` opens.
+const FADE_IN: Duration = Duration::from_millis(350);
+const FADE_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const BATTERY_REFRESH: Duration = Duration::from_secs(30);
 
 /// Ignore tiny pointer movement (logical pixels) so desk vibrations or optical
 /// sensor jitter don't dismiss the screensaver.
@@ -83,16 +91,20 @@ pub fn run(style: ClockStyle) -> Result<()> {
         surfaces: Vec::new(),
         seats: Vec::new(),
         started: Instant::now(),
+        fade_start: None,
+        battery_cache: None,
         exit: false,
         style,
     };
 
-    // Redraw once per second, aligned to the wall-clock second boundary.
+    // Drive the short fade-in at ~60 fps, then settle into 1 Hz wall-clock updates.
     event_loop
         .handle()
         .insert_source(Timer::immediate(), |_, _, saver| {
             saver.draw_all();
-            TimeoutAction::ToDuration(until_next_second())
+            let next =
+                if saver.needs_fade_ticks() { FADE_FRAME_INTERVAL } else { until_next_second() };
+            TimeoutAction::ToDuration(next)
         })
         .map_err(|e| anyhow::anyhow!("failed to register timer: {e}"))?;
 
@@ -159,6 +171,8 @@ struct Saver {
     seats: Vec<SeatDevices>,
 
     started: Instant,
+    fade_start: Option<Instant>,
+    battery_cache: Option<(Instant, Option<String>)>,
     exit: bool,
     style: ClockStyle,
 }
@@ -174,17 +188,50 @@ impl Saver {
         }
     }
 
+    fn fade_factor(&self) -> f32 {
+        if !self.style.fade {
+            return 1.0;
+        }
+        let Some(start) = self.fade_start else { return 0.0 };
+        let t = (start.elapsed().as_secs_f32() / FADE_IN.as_secs_f32()).clamp(0.0, 1.0);
+        // Smooth cubic ease-out.
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    fn needs_fade_ticks(&self) -> bool {
+        self.style.fade && self.fade_factor() < 1.0
+    }
+
+    fn battery_label(&mut self) -> Option<String> {
+        if !self.style.show_battery {
+            return None;
+        }
+        let stale = match &self.battery_cache {
+            Some((at, _)) => at.elapsed() >= BATTERY_REFRESH,
+            None => true,
+        };
+        if stale {
+            let label = battery::read().map(|b| b.label());
+            self.battery_cache = Some((Instant::now(), label));
+        }
+        self.battery_cache.as_ref().and_then(|(_, label)| label.clone())
+    }
+
     fn draw_all(&mut self) {
         let now = Local::now();
+        let fade = self.fade_factor();
+        let bat = self.battery_label();
         for s in &mut self.surfaces {
-            draw_surface(s, &self.shm, now, &self.style);
+            draw_surface(s, &self.shm, now, &self.style, fade, bat.as_deref());
         }
     }
 
     fn draw_by_surface(&mut self, wl: &wl_surface::WlSurface) {
         let now = Local::now();
+        let fade = self.fade_factor();
+        let bat = self.battery_label();
         if let Some(s) = self.surfaces.iter_mut().find(|s| s.layer.wl_surface() == wl) {
-            draw_surface(s, &self.shm, now, &self.style);
+            draw_surface(s, &self.shm, now, &self.style, fade, bat.as_deref());
         }
     }
 
@@ -207,7 +254,14 @@ impl Saver {
     }
 }
 
-fn draw_surface(s: &mut Surface, shm: &Shm, now: chrono::DateTime<Local>, style: &ClockStyle) {
+fn draw_surface(
+    s: &mut Surface,
+    shm: &Shm,
+    now: chrono::DateTime<Local>,
+    style: &ClockStyle,
+    fade: f32,
+    battery: Option<&str>,
+) {
     if !s.configured || s.width == 0 || s.height == 0 {
         return;
     }
@@ -248,7 +302,7 @@ fn draw_surface(s: &mut Surface, shm: &Shm, now: chrono::DateTime<Local>, style:
             s.pixmap.insert(pm)
         }
     };
-    clock::render(pixmap, now, style);
+    clock::render_frame(pixmap, now, style, fade, battery);
 
     // tiny-skia stores premultiplied RGBA; wl_shm Argb8888 is native-endian 0xAARRGGBB.
     for (dst, src) in canvas.chunks_exact_mut(4).zip(pixmap.data().chunks_exact(4)) {
@@ -334,6 +388,9 @@ impl LayerShellHandler for Saver {
             s.width = w;
             s.height = h;
             s.configured = true;
+            if self.fade_start.is_none() && w > 0 && h > 0 {
+                self.fade_start = Some(Instant::now());
+            }
         }
         self.draw_by_surface(layer.wl_surface());
     }

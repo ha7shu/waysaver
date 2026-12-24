@@ -6,6 +6,17 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Brightness multiplier (`--brightness`) and automatic night-time dimming (`--night-dim`,
+  `--night-hours`, default `22:00-07:00`), blending cleanly toward the background colour.
+- `minimal` text clock face (`--face minimal`) using the embedded `JetBrains Mono NL Light`.
+- Smooth 350 ms cubic ease-out fade-in when `waysaver show` opens (`--no-fade` to disable).
+- Optional laptop battery line (`--show-battery` / `battery = true`), reading
+  `/sys/class/power_supply` directly and skipping peripheral `Device`-scoped batteries.
+- Localised weekday/month names via `LC_ALL` / `LC_TIME` / `LANG` for 14 languages
+  (`de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `no`/`nb`, `fi`, `tr`, `ru`, `uk`),
+  with a unit test verifying glyph coverage in the embedded font.
+
 ### Fixed
 - Ignore tiny pointer jitter (`< 10 px` from entry/grace anchor) so desk vibrations or
   optical mouse drift don't accidentally dismiss `waysaver show`.

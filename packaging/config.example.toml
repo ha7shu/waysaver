@@ -6,6 +6,9 @@
 # Seconds of inactivity before `waysaver daemon` starts the screensaver.
 timeout = 300
 
+# Clock face: "seven-seg" or "minimal".
+face = "seven-seg"
+
 # Colour of digits and text:
 # amber, green, ice, rose, violet, white, or "#rrggbb".
 color = "amber"
@@ -13,27 +16,40 @@ color = "amber"
 # Background colour (pure black is best for OLED displays).
 background = "#000000"
 
+# Overall brightness multiplier (0.05 to 1.0).
+brightness = 1.0
+
+# Optional extra dimming during night_hours (0.05 to 1.0). Uncomment to enable.
+# night_dim = 0.35
+night_hours = "22:00-07:00"
+
 # How to display seconds: "bar", "digits", or "off".
 seconds = "bar"
 
 # Use a 12-hour clock with an AM/PM label.
 twelve_hour = false
 
-# Show the date line under the clock.
+# Show the date line under the clock (uses LC_ALL / LC_TIME / LANG for month/weekday names).
 date = true
 
 # strftime pattern for the date line (displayed in upper case).
 date_format = "%A · %-d %B %Y"
 
+# Show laptop battery percentage below the date (ignored on desktops).
+battery = false
+
 # Slowly shift the clock once a minute to help prevent OLED burn-in.
 # Set to false to keep the clock strictly centered.
 drift = true
 
-# Soft glow around lit digits and colon.
+# Soft glow around lit digits and colon ("seven-seg" face).
 glow = true
 
-# Slightly italicised/slanted digits.
+# Slightly italicised/slanted digits ("seven-seg" face).
 slant = true
 
 # Dim the colon on odd seconds.
 pulse_colon = true
+
+# Smoothly fade in when `waysaver show` opens.
+fade = true

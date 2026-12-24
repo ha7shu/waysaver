@@ -5,9 +5,11 @@
 //!   * `daemon`  – wait for the user to go idle, then run `show`
 //!   * `preview` – render one frame to a PNG (no Wayland needed; handy for development)
 
+mod battery;
 mod clock;
 mod config;
 mod idle;
+mod locale;
 mod saver;
 mod text;
 
@@ -18,7 +20,7 @@ use chrono::{DateTime, Local};
 use clap::{Args, Parser, Subcommand};
 use tiny_skia::Pixmap;
 
-use clock::{ClockStyle, SecondsStyle};
+use clock::{ClockFace, ClockStyle, NightHours, SecondsStyle};
 use config::Config;
 
 #[derive(Parser)]
@@ -63,6 +65,10 @@ enum Command {
 
 #[derive(Args, Clone, Default)]
 struct StyleArgs {
+    /// Clock face style.
+    #[arg(long, value_enum)]
+    face: Option<ClockFace>,
+
     /// Colour: amber, green, ice, rose, violet, white, or #rrggbb.
     #[arg(long, value_parser = clock::parse_color)]
     color: Option<[u8; 3]>,
@@ -70,6 +76,18 @@ struct StyleArgs {
     /// Background colour (black is best for OLED screens).
     #[arg(long, value_parser = clock::parse_color)]
     background: Option<[u8; 3]>,
+
+    /// Overall brightness multiplier (0.05 to 1.0).
+    #[arg(long, value_parser = clock::parse_brightness)]
+    brightness: Option<f32>,
+
+    /// Extra brightness multiplier applied during --night-hours (0.05 to 1.0).
+    #[arg(long, value_parser = clock::parse_brightness)]
+    night_dim: Option<f32>,
+
+    /// Local time window for --night-dim, as HH:MM-HH:MM (default: 22:00-07:00).
+    #[arg(long, value_parser = clock::parse_night_hours)]
+    night_hours: Option<NightHours>,
 
     /// How to show seconds.
     #[arg(long, value_enum)]
@@ -87,21 +105,29 @@ struct StyleArgs {
     #[arg(long, value_parser = clock::validate_date_format)]
     date_format: Option<String>,
 
+    /// Show laptop battery percentage below the date (ignored on desktops).
+    #[arg(long)]
+    show_battery: bool,
+
     /// Keep the clock fixed instead of slowly drifting (drifting reduces OLED burn-in).
     #[arg(long)]
     no_drift: bool,
 
-    /// Turn off the soft glow around the digits.
+    /// Turn off the soft glow around the digits (`seven-seg` face).
     #[arg(long)]
     no_glow: bool,
 
-    /// Draw upright digits instead of slightly slanted ones.
+    /// Draw upright digits instead of slightly slanted ones (`seven-seg` face).
     #[arg(long)]
     no_slant: bool,
 
     /// Keep the colon lit instead of pulsing it every second.
     #[arg(long)]
     steady_colon: bool,
+
+    /// Disable the smooth fade-in when `waysaver show` opens.
+    #[arg(long)]
+    no_fade: bool,
 }
 
 impl StyleArgs {
@@ -111,15 +137,22 @@ impl StyleArgs {
         let show_date = !self.no_date && cfg.date.unwrap_or(true);
         let fmt = self.date_format.or_else(|| cfg.date_format.clone()).or(defaults.date_format);
         ClockStyle {
+            face: self.face.or(cfg.face).unwrap_or(defaults.face),
             color: self.color.or(cfg.color).unwrap_or(defaults.color),
             background: self.background.or(cfg.background).unwrap_or(defaults.background),
+            brightness: self.brightness.or(cfg.brightness).unwrap_or(defaults.brightness),
+            night_dim: self.night_dim.or(cfg.night_dim).or(defaults.night_dim),
+            night_hours: self.night_hours.or(cfg.night_hours).unwrap_or(defaults.night_hours),
             seconds: self.seconds.or(cfg.seconds).unwrap_or(defaults.seconds),
             twelve_hour: self.twelve_hour || cfg.twelve_hour.unwrap_or(defaults.twelve_hour),
             drift: !self.no_drift && cfg.drift.unwrap_or(defaults.drift),
             glow: !self.no_glow && cfg.glow.unwrap_or(defaults.glow),
             slant: !self.no_slant && cfg.slant.unwrap_or(defaults.slant),
             pulse_colon: !self.steady_colon && cfg.pulse_colon.unwrap_or(defaults.pulse_colon),
+            fade: !self.no_fade && cfg.fade.unwrap_or(defaults.fade),
+            show_battery: self.show_battery || cfg.battery.unwrap_or(defaults.show_battery),
             date_format: if show_date { fmt } else { None },
+            lang: defaults.lang,
         }
     }
 }
@@ -142,7 +175,15 @@ fn main() -> Result<()> {
         }
         Command::Preview { out, width, height, at, style } => {
             let mut pixmap = Pixmap::new(width, height).context("invalid preview size")?;
-            clock::render(&mut pixmap, at.unwrap_or_else(Local::now), &style.resolve(&cfg));
+            let resolved = style.resolve(&cfg);
+            let bat = resolved.show_battery.then(battery::read).flatten().map(|b| b.label());
+            clock::render_frame(
+                &mut pixmap,
+                at.unwrap_or_else(Local::now),
+                &resolved,
+                1.0,
+                bat.as_deref(),
+            );
             pixmap.save_png(&out).with_context(|| format!("writing {}", out.display()))?;
             println!("wrote {}", out.display());
             Ok(())
