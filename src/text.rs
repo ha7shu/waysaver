@@ -8,7 +8,7 @@
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 use ttf_parser::{Face, OutlineBuilder};
 
-static FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Poppins-Light.ttf");
+static FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMonoNL-Light.ttf");
 
 /// Horizontal anchor for [`draw`].
 #[derive(Clone, Copy)]

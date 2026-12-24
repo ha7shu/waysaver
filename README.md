@@ -43,7 +43,7 @@ Wayland has no "run any program as a screensaver" hook like X11's XScreenSaver, 
 ## Features
 
 - **Crisp vector clock face:** seven-segment display with soft glow, slight slant, pulsing colon, seconds progress bar (or digits), and letter-spaced date line.
-- **No runtime font dependencies:** `Poppins Light` (SIL OFL 1.1) is embedded straight into the binary.
+- **No runtime font dependencies:** `JetBrains Mono NL Light` (SIL OFL 1.1) is embedded straight into the binary.
 - **OLED-friendly:** pure black background by default and slow deterministic drift once a minute to help prevent burn-in.
 - **Multi-monitor & multi-seat aware:** opens an overlay on every connected output and handles keyboard, pointer, and touch input across seats.
 - **Respects idle inhibitors:** uses `ext-idle-notify-v1`'s standard idle notification so videos and presentations keep it away.
@@ -213,5 +213,5 @@ Issues and pull requests are welcome — especially reports from other composito
 ## License
 
 Code: [MIT](LICENSE) © 2026 Harsh Sharma.
-Bundled font (`Poppins Light`): © 2020 The Poppins Project Authors, licensed under the
+Bundled font (`JetBrains Mono NL Light`): © 2020 The JetBrains Mono Project Authors, licensed under the
 [SIL Open Font License 1.1](assets/fonts/OFL.txt).

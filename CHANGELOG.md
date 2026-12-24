@@ -6,6 +6,12 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Replaced bundled `Poppins Light` with `JetBrains Mono NL Light` (SIL OFL 1.1) for a
+  crisper instrument-style date line and AM/PM label; refreshed README screenshots.
+- Removed `CONTRIBUTING.md` and `.github/ISSUE_TEMPLATE/`, lightly trimmed `README.md`
+  and `packaging/install.sh`.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added
