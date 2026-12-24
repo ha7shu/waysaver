@@ -9,50 +9,34 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 BIN_DIR="${XDG_BIN_HOME:-${HOME}/.local/bin}"
 CONFIG_ROOT="${XDG_CONFIG_HOME:-${HOME}/.config}"
-CONFIG_DIR="${CONFIG_ROOT}/waysaver"
-CONFIG_FILE="${CONFIG_DIR}/config.toml"
-UNIT_DIR="${CONFIG_ROOT}/systemd/user"
-UNIT_FILE="${UNIT_DIR}/waysaver.service"
-
+CONFIG_FILE="${CONFIG_ROOT}/waysaver/config.toml"
+UNIT_FILE="${CONFIG_ROOT}/systemd/user/waysaver.service"
 BIN_PATH="${BIN_DIR}/waysaver"
 
 ACTION="install"
 SETUP_SYSTEMD=1
 
 usage() {
-    cat <<'EOF'
-Usage: install.sh [OPTIONS]
-
-Options:
-  --uninstall    Stop/disable the service and remove the binary and unit file
-                 (keeps your config.toml).
-  --no-systemd   Skip installing/enabling the systemd user service.
-  -h, --help     Show this help message.
-EOF
+    echo "Usage: install.sh [--uninstall] [--no-systemd] [-h|--help]"
 }
 
 for arg in "$@"; do
     case "${arg}" in
         --uninstall) ACTION="uninstall" ;;
         --no-systemd) SETUP_SYSTEMD=0 ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            echo "error: unknown option '${arg}'" >&2
-            usage >&2
-            exit 1
-            ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "error: unknown option '${arg}'" >&2; usage >&2; exit 1 ;;
     esac
 done
 
 uninstall() {
+    local has_systemctl=0
     if [[ "${SETUP_SYSTEMD}" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+        has_systemctl=1
         systemctl --user disable --now waysaver.service 2>/dev/null || true
     fi
     rm -f "${UNIT_FILE}" "${BIN_PATH}"
-    if [[ "${SETUP_SYSTEMD}" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+    if [[ "${has_systemctl}" -eq 1 ]]; then
         systemctl --user daemon-reload 2>/dev/null || true
     fi
     echo "Removed ${BIN_PATH} and ${UNIT_FILE}."
@@ -64,8 +48,6 @@ uninstall() {
 find_binary() {
     if [[ -x "${ROOT_DIR}/waysaver" ]]; then
         echo "${ROOT_DIR}/waysaver"
-    elif [[ -x "${SCRIPT_DIR}/waysaver" ]]; then
-        echo "${SCRIPT_DIR}/waysaver"
     elif [[ -x "${ROOT_DIR}/target/release/waysaver" ]]; then
         echo "${ROOT_DIR}/target/release/waysaver"
     elif [[ -f "${ROOT_DIR}/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
@@ -95,7 +77,7 @@ elif [[ -f "${CONFIG_FILE}" ]]; then
 fi
 
 if [[ "${SETUP_SYSTEMD}" -eq 1 ]]; then
-    mkdir -p "${UNIT_DIR}"
+    mkdir -p "$(dirname "${UNIT_FILE}")"
     cat > "${UNIT_FILE}" <<EOF
 [Unit]
 Description=waysaver idle daemon (Wayland screensaver and clock)

@@ -60,9 +60,7 @@ Requires a compositor implementing both `wlr-layer-shell` and `ext-idle-notify-v
 | Hyprland, river, niri, labwc | Expected to work (both protocols are supported). |
 | GNOME (Mutter) | **Not supported** — Mutter does not implement `wlr-layer-shell`. |
 
-Tried it on your compositor? Please open a
-[**Compatibility report**](https://github.com/ha7shu/waysaver/issues/new?template=compatibility-report.yml)
-so this table can be updated.
+Tried it on your compositor? Please open an issue so this table can be updated.
 
 ## Install
 
@@ -196,21 +194,6 @@ service with `systemctl --user restart waysaver.service` if you changed `timeout
 desktop's lock timer *longer* than `--timeout` (e.g. in KDE: System Settings → Screen
 Locking → "Lock screen automatically after"), or trigger `loginctl lock-session` separately.
 
-## Project layout
-
-```text
-src/main.rs                    CLI (clap): show / daemon / preview + option validation
-src/config.rs                  optional ~/.config/waysaver/config.toml parser
-src/clock.rs                   seven-segment clock renderer (tiny-skia, no Wayland code)
-src/text.rs                    vector text outlines from embedded font (ttf-parser)
-src/saver.rs                   layer-shell surfaces, shm buffers, input (smithay-client-toolkit)
-src/idle.rs                    idle daemon (wayland-client + ext-idle-notify-v1)
-assets/fonts/                  Poppins Light + SIL OFL 1.1 license
-packaging/config.example.toml  annotated example configuration
-packaging/install.sh           installer / uninstaller for release tarballs and source
-packaging/waysaver.service     systemd user unit (for cargo install users)
-```
-
 ## Roadmap
 
 - [x] Config file (`~/.config/waysaver/config.toml`)
@@ -225,10 +208,7 @@ packaging/waysaver.service     systemd user unit (for cargo install users)
 
 ## Contributing
 
-Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
-Testing `waysaver` on your compositor and filing a
-[Compatibility report](https://github.com/ha7shu/waysaver/issues/new?template=compatibility-report.yml)
-is especially helpful.
+Issues and pull requests are welcome — especially reports from other compositors.
 
 ## License
 
