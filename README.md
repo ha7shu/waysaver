@@ -35,6 +35,7 @@ Wayland has no "run any program as a screensaver" hook like X11's XScreenSaver, 
 |---|---|---|
 | `waysaver show` | `wlr-layer-shell` | Draws a fullscreen clock on the overlay layer of every monitor; exits on any key, click, scroll, mouse movement, or touch. |
 | `waysaver daemon` | `ext-idle-notify-v1` | Waits for the compositor to report idle, then launches `show`; stops it on resume. Respects idle inhibitors (video players, presentations). |
+| `waysaver setup` | none | Interactive configuration wizard (alias: `configure`) with live terminal clock preview, backup & write `config.toml`, and optional `systemd` setup. |
 | `waysaver preview` | none | Renders a single frame to PNG without a compositor — handy for tweaking the look. |
 
 > **Status: early / v0.3.** `waysaver` is a screensaver, **not a screen locker**. It does
@@ -76,9 +77,10 @@ cd waysaver-*-linux-gnu
 ./packaging/install.sh
 ```
 
-This installs the binary to `~/.local/bin/waysaver`, creates
-`~/.config/waysaver/config.toml` (if you don't already have one), and enables the
-`systemd` user service so `waysaver daemon` starts automatically at login.
+This installs the binary to `~/.local/bin/waysaver` and, when run in a terminal,
+launches `waysaver setup` to walk you through configuring `~/.config/waysaver/config.toml`
+and enabling the `systemd` user service. Pass `--no-setup` for a non-interactive install
+(writes the default config and enables the service directly).
 
 To uninstall later (keeping your config file):
 
@@ -115,6 +117,14 @@ cargo install --path .        # installs to ~/.cargo/bin/waysaver
 ```
 
 ## Configuration
+
+Run the interactive setup wizard (like `p10k configure`) to pick your clock face,
+colors, date format, dimming, effects, idle timeout, and `systemd` service with a live
+preview right in your terminal:
+
+```sh
+waysaver setup        # alias: waysaver configure
+```
 
 `waysaver` reads optional settings from `~/.config/waysaver/config.toml` (or
 `$XDG_CONFIG_HOME/waysaver/config.toml`). CLI flags always override values in the file.

@@ -3,6 +3,7 @@
 //! Subcommands:
 //!   * `show`    – display the screensaver now (exits on any input)
 //!   * `daemon`  – wait for the user to go idle, then run `show`
+//!   * `setup`   – interactive wizard to configure waysaver and its systemd service
 //!   * `preview` – render one frame to a PNG (no Wayland needed; handy for development)
 
 mod battery;
@@ -11,6 +12,7 @@ mod config;
 mod idle;
 mod locale;
 mod saver;
+mod setup;
 mod text;
 
 use std::{path::PathBuf, time::Duration};
@@ -60,6 +62,22 @@ enum Command {
         at: Option<DateTime<Local>>,
         #[command(flatten)]
         style: StyleArgs,
+    },
+
+    /// Interactive setup wizard with live clock preview (alias: `configure`).
+    #[command(visible_alias = "configure")]
+    Setup {
+        /// Write configuration to this path instead of ~/.config/waysaver/config.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Skip offering to install, enable, or restart the systemd user service.
+        #[arg(long)]
+        no_systemd: bool,
+
+        /// Skip offering a full-screen `waysaver show` preview before saving.
+        #[arg(long)]
+        no_preview: bool,
     },
 }
 
@@ -165,15 +183,24 @@ fn validate_show_args(show_args: &[String]) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cfg = config::load_default()?;
     match cli.command {
-        Command::Show(style) => saver::run(style.resolve(&cfg)),
+        Command::Setup { config, no_systemd, no_preview } => setup::run(setup::SetupOptions {
+            config_path: config,
+            setup_systemd: !no_systemd,
+            allow_preview: !no_preview,
+        }),
+        Command::Show(style) => {
+            let cfg = config::load_default()?;
+            saver::run(style.resolve(&cfg))
+        }
         Command::Daemon { timeout, show_args } => {
+            let cfg = config::load_default()?;
             validate_show_args(&show_args)?;
             let timeout_secs = timeout.or(cfg.timeout).unwrap_or(300);
             idle::run(Duration::from_secs(timeout_secs), show_args)
         }
         Command::Preview { out, width, height, at, style } => {
+            let cfg = config::load_default()?;
             let mut pixmap = Pixmap::new(width, height).context("invalid preview size")?;
             let resolved = style.resolve(&cfg);
             let bat = resolved.show_battery.then(battery::read).flatten().map(|b| b.label());

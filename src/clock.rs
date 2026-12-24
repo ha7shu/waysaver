@@ -130,6 +130,40 @@ impl Default for ClockStyle {
     }
 }
 
+/// Return the built-in colour name for `rgb`, if it matches one.
+pub fn color_name(rgb: [u8; 3]) -> Option<&'static str> {
+    match rgb {
+        [0xff, 0xb0, 0x00] => Some("amber"),
+        [0x39, 0xff, 0x88] => Some("green"),
+        [0x7d, 0xd3, 0xfc] => Some("ice"),
+        [0xff, 0x6b, 0x8b] => Some("rose"),
+        [0xb7, 0x94, 0xf6] => Some("violet"),
+        [0xf2, 0xf2, 0xf2] => Some("white"),
+        _ => None,
+    }
+}
+
+/// Format an RGB colour as lowercase `#rrggbb`.
+pub fn format_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+/// Format a colour as a built-in name if known, otherwise `#rrggbb`.
+pub fn format_color(rgb: [u8; 3]) -> String {
+    color_name(rgb).map(str::to_string).unwrap_or_else(|| format_hex(rgb))
+}
+
+/// Format a [`NightHours`] window as `HH:MM-HH:MM`.
+pub fn format_night_hours(nh: NightHours) -> String {
+    format!(
+        "{:02}:{:02}-{:02}:{:02}",
+        nh.start_min / 60,
+        nh.start_min % 60,
+        nh.end_min / 60,
+        nh.end_min % 60
+    )
+}
+
 /// Parse a colour name (`amber`, `green`, `ice`, `rose`, `violet`, `white`) or `#rrggbb`.
 pub fn parse_color(s: &str) -> Result<[u8; 3], String> {
     let named = match s.trim().to_ascii_lowercase().as_str() {

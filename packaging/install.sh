@@ -15,15 +15,17 @@ BIN_PATH="${BIN_DIR}/waysaver"
 
 ACTION="install"
 SETUP_SYSTEMD=1
+RUN_SETUP=1
 
 usage() {
-    echo "Usage: install.sh [--uninstall] [--no-systemd] [-h|--help]"
+    echo "Usage: install.sh [--uninstall] [--no-systemd] [--no-setup] [-h|--help]"
 }
 
 for arg in "$@"; do
     case "${arg}" in
         --uninstall) ACTION="uninstall" ;;
         --no-systemd) SETUP_SYSTEMD=0 ;;
+        --no-setup) RUN_SETUP=0 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error: unknown option '${arg}'" >&2; usage >&2; exit 1 ;;
     esac
@@ -69,16 +71,25 @@ SRC_BIN="$(find_binary)"
 install -Dm755 "${SRC_BIN}" "${BIN_PATH}"
 echo "Installed binary to ${BIN_PATH}"
 
-if [[ -f "${SCRIPT_DIR}/config.example.toml" && ! -f "${CONFIG_FILE}" ]]; then
-    install -Dm644 "${SCRIPT_DIR}/config.example.toml" "${CONFIG_FILE}"
-    echo "Created default config at ${CONFIG_FILE}"
-elif [[ -f "${CONFIG_FILE}" ]]; then
-    echo "Kept existing config at ${CONFIG_FILE}"
-fi
+if [[ "${RUN_SETUP}" -eq 1 && -t 0 && -t 1 ]]; then
+    setup_args=()
+    if [[ "${SETUP_SYSTEMD}" -eq 0 ]]; then
+        setup_args+=(--no-systemd)
+    fi
+    if ! "${BIN_PATH}" setup "${setup_args[@]}"; then
+        echo "Note: setup did not complete. Run '${BIN_PATH} setup' anytime to configure waysaver." >&2
+    fi
+else
+    if [[ -f "${SCRIPT_DIR}/config.example.toml" && ! -f "${CONFIG_FILE}" ]]; then
+        install -Dm644 "${SCRIPT_DIR}/config.example.toml" "${CONFIG_FILE}"
+        echo "Created default config at ${CONFIG_FILE}"
+    elif [[ -f "${CONFIG_FILE}" ]]; then
+        echo "Kept existing config at ${CONFIG_FILE}"
+    fi
 
-if [[ "${SETUP_SYSTEMD}" -eq 1 ]]; then
-    mkdir -p "$(dirname "${UNIT_FILE}")"
-    cat > "${UNIT_FILE}" <<EOF
+    if [[ "${SETUP_SYSTEMD}" -eq 1 ]]; then
+        mkdir -p "$(dirname "${UNIT_FILE}")"
+        cat > "${UNIT_FILE}" <<EOF
 [Unit]
 Description=waysaver idle daemon (Wayland screensaver and clock)
 PartOf=graphical-session.target
@@ -93,16 +104,21 @@ RestartSec=3
 [Install]
 WantedBy=graphical-session.target
 EOF
-    echo "Wrote systemd user unit to ${UNIT_FILE}"
+        echo "Wrote systemd user unit to ${UNIT_FILE}"
 
-    if command -v systemctl >/dev/null 2>&1; then
-        if systemctl --user daemon-reload && systemctl --user enable waysaver.service; then
-            systemctl --user restart waysaver.service || true
-            echo "Enabled waysaver.service (runs automatically on login)."
-        else
-            echo "Note: could not contact systemd user session; run manually later:" >&2
-            echo "  systemctl --user daemon-reload && systemctl --user enable --now waysaver.service" >&2
+        if command -v systemctl >/dev/null 2>&1; then
+            if systemctl --user daemon-reload && systemctl --user enable waysaver.service; then
+                systemctl --user restart waysaver.service || true
+                echo "Enabled waysaver.service (runs automatically on login)."
+            else
+                echo "Note: could not contact systemd user session; run manually later:" >&2
+                echo "  systemctl --user daemon-reload && systemctl --user enable --now waysaver.service" >&2
+            fi
         fi
+    fi
+
+    if [[ "${RUN_SETUP}" -eq 1 ]]; then
+        echo "Tip: run '${BIN_PATH} setup' in a terminal for the interactive configuration wizard."
     fi
 fi
 
