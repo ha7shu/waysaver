@@ -1,0 +1,29 @@
+[package]
+name = "waysaver"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A small, native Wayland screensaver and clock (layer-shell + ext-idle-notify)"
+license = "MIT"
+repository = "https://github.com/ha7shu/waysaver"
+readme = "README.md"
+exclude = ["docs/"]
+keywords = ["wayland", "screensaver", "clock", "kde", "layer-shell"]
+categories = ["command-line-utilities", "graphics"]
+
+[dependencies]
+anyhow = "1.0.105"
+calloop = "0.14.5"
+calloop-wayland-source = "0.4.2"
+chrono = "0.4.46"
+clap = { version = "4.6.10", features = ["derive"] }
+smithay-client-toolkit = "0.21.1"
+tiny-skia = "0.12.0"
+ttf-parser = "0.25.1"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

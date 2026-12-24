@@ -1,0 +1,623 @@
+//! The fullscreen screensaver itself.
+//!
+//! Uses `wlr-layer-shell` to put one surface on the `overlay` layer of every
+//! output, draws the clock into a shared-memory buffer once a second, and quits
+//! on any keyboard or pointer activity.
+//!
+//! KWin (Plasma 6) implements `wlr-layer-shell`, as do Sway, Hyprland, river, etc.
+//! GNOME's Mutter does *not*, so this program will not run there.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use calloop::{
+    EventLoop,
+    timer::{TimeoutAction, Timer},
+};
+use calloop_wayland_source::WaylandSource;
+use chrono::{Local, Timelike};
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_registry,
+    output::{OutputHandler, OutputState},
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        Capability, SeatHandler, SeatState,
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        touch::TouchHandler,
+    },
+    shell::{
+        WaylandSurface,
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+    },
+    shm::{Shm, ShmHandler, slot::SlotPool},
+};
+use tiny_skia::Pixmap;
+use wayland_client::{
+    Connection, QueueHandle,
+    globals::registry_queue_init,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch},
+};
+
+use crate::clock::{self, ClockStyle};
+
+/// Ignore input for this long after start-up, so the pointer "entering" the new
+/// surface (or the key release that launched us) doesn't close it immediately.
+const INPUT_GRACE: Duration = Duration::from_millis(600);
+
+/// Run the screensaver until the user interacts with it.
+pub fn run(style: ClockStyle) -> Result<()> {
+    let conn = Connection::connect_to_env().context(
+        "could not connect to a Wayland compositor (is WAYLAND_DISPLAY set? are you on Wayland?)",
+    )?;
+    let (globals, event_queue) = registry_queue_init(&conn)?;
+    let qh = event_queue.handle();
+
+    let mut event_loop: EventLoop<Saver> = EventLoop::try_new()?;
+    WaylandSource::new(conn.clone(), event_queue)
+        .insert(event_loop.handle())
+        .map_err(|e| anyhow::anyhow!("failed to register wayland source: {e}"))?;
+
+    let compositor = CompositorState::bind(&globals, &qh).context("wl_compositor not available")?;
+    let layer_shell = LayerShell::bind(&globals, &qh).context(
+        "compositor does not support wlr-layer-shell (GNOME/Mutter doesn't; KDE, Sway, Hyprland do)",
+    )?;
+    let shm = Shm::bind(&globals, &qh).context("wl_shm not available")?;
+
+    let mut saver = Saver {
+        registry_state: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+        compositor,
+        layer_shell,
+        shm,
+        surfaces: Vec::new(),
+        seats: Vec::new(),
+        started: Instant::now(),
+        exit: false,
+        style,
+    };
+
+    // Redraw once per second, aligned to the wall-clock second boundary.
+    event_loop
+        .handle()
+        .insert_source(Timer::immediate(), |_, _, saver| {
+            saver.draw_all();
+            TimeoutAction::ToDuration(until_next_second())
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register timer: {e}"))?;
+
+    while !saver.exit {
+        event_loop.dispatch(None, &mut saver)?;
+    }
+    Ok(())
+}
+
+fn until_next_second() -> Duration {
+    let nanos = Local::now().nanosecond().min(999_999_999) as u64;
+    Duration::from_nanos(1_000_000_000 - nanos) + Duration::from_millis(5)
+}
+
+struct Surface {
+    layer: LayerSurface,
+    pool: Option<SlotPool>,
+    pixmap: Option<Pixmap>,
+    /// Logical size, as given by the compositor.
+    width: u32,
+    height: u32,
+    scale: i32,
+    configured: bool,
+}
+
+impl Surface {
+    fn reset_buffers(&mut self) {
+        self.pool = None;
+        self.pixmap = None;
+    }
+}
+
+struct SeatDevices {
+    seat: wl_seat::WlSeat,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    touch: Option<wl_touch::WlTouch>,
+}
+
+impl SeatDevices {
+    fn release_all(self) {
+        if let Some(k) = self.keyboard {
+            k.release();
+        }
+        if let Some(p) = self.pointer {
+            p.release();
+        }
+        if let Some(t) = self.touch {
+            t.release();
+        }
+    }
+}
+
+struct Saver {
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
+    shm: Shm,
+
+    surfaces: Vec<Surface>,
+    seats: Vec<SeatDevices>,
+
+    started: Instant,
+    exit: bool,
+    style: ClockStyle,
+}
+
+impl Saver {
+    fn input_armed(&self) -> bool {
+        self.started.elapsed() >= INPUT_GRACE
+    }
+
+    fn quit_on_input(&mut self) {
+        if self.input_armed() {
+            self.exit = true;
+        }
+    }
+
+    fn draw_all(&mut self) {
+        let now = Local::now();
+        for s in &mut self.surfaces {
+            draw_surface(s, &self.shm, now, &self.style);
+        }
+    }
+
+    fn draw_by_surface(&mut self, wl: &wl_surface::WlSurface) {
+        let now = Local::now();
+        if let Some(s) = self.surfaces.iter_mut().find(|s| s.layer.wl_surface() == wl) {
+            draw_surface(s, &self.shm, now, &self.style);
+        }
+    }
+
+    fn find_surface(&mut self, wl: &wl_surface::WlSurface) -> Option<&mut Surface> {
+        self.surfaces.iter_mut().find(|s| s.layer.wl_surface() == wl)
+    }
+
+    fn seat_devices_mut(&mut self, seat: &wl_seat::WlSeat) -> &mut SeatDevices {
+        if let Some(idx) = self.seats.iter().position(|s| &s.seat == seat) {
+            return &mut self.seats[idx];
+        }
+        self.seats.push(SeatDevices {
+            seat: seat.clone(),
+            keyboard: None,
+            pointer: None,
+            touch: None,
+        });
+        self.seats.last_mut().expect("just pushed")
+    }
+}
+
+fn draw_surface(s: &mut Surface, shm: &Shm, now: chrono::DateTime<Local>, style: &ClockStyle) {
+    if !s.configured || s.width == 0 || s.height == 0 {
+        return;
+    }
+    let scale = s.scale.max(1);
+    let scale_u32 = scale as u32;
+    let (Some(pw), Some(ph)) = (s.width.checked_mul(scale_u32), s.height.checked_mul(scale_u32))
+    else {
+        return;
+    };
+    let (Ok(pw_i32), Ok(ph_i32)) = (i32::try_from(pw), i32::try_from(ph)) else {
+        return;
+    };
+    let Some(stride_usize) = (pw as usize).checked_mul(4) else {
+        return;
+    };
+    let (Ok(stride), Some(buf_len)) =
+        (i32::try_from(stride_usize), stride_usize.checked_mul(ph as usize))
+    else {
+        return;
+    };
+
+    let pool = match s.pool.as_mut() {
+        Some(pool) => pool,
+        None => {
+            let Ok(pool) = SlotPool::new(buf_len, shm) else { return };
+            s.pool.insert(pool)
+        }
+    };
+    let Ok((buffer, canvas)) = pool.create_buffer(pw_i32, ph_i32, stride, wl_shm::Format::Argb8888)
+    else {
+        return;
+    };
+
+    let pixmap = match s.pixmap.as_mut() {
+        Some(pm) if pm.width() == pw && pm.height() == ph => pm,
+        _ => {
+            let Some(pm) = Pixmap::new(pw, ph) else { return };
+            s.pixmap.insert(pm)
+        }
+    };
+    clock::render(pixmap, now, style);
+
+    // tiny-skia stores premultiplied RGBA; wl_shm Argb8888 is native-endian 0xAARRGGBB.
+    for (dst, src) in canvas.chunks_exact_mut(4).zip(pixmap.data().chunks_exact(4)) {
+        let px = ((src[3] as u32) << 24)
+            | ((src[0] as u32) << 16)
+            | ((src[1] as u32) << 8)
+            | (src[2] as u32);
+        dst.copy_from_slice(&px.to_ne_bytes());
+    }
+
+    let surface = s.layer.wl_surface();
+    surface.set_buffer_scale(scale);
+    surface.damage_buffer(0, 0, pw_i32, ph_i32);
+    if buffer.attach_to(surface).is_err() {
+        return;
+    }
+    s.layer.commit();
+}
+
+// ---------------------------------------------------------------------------
+// Output handling: one overlay surface per monitor (including hot-plugged ones).
+// ---------------------------------------------------------------------------
+
+impl OutputHandler for Saver {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        let surface = self.compositor.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some("waysaver"),
+            Some(&output),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_size(0, 0); // 0,0 = let the compositor size us to the output
+        layer.set_exclusive_zone(-1); // cover panels instead of making room for them
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        layer.commit();
+
+        self.surfaces.push(Surface {
+            layer,
+            pool: None,
+            pixmap: None,
+            width: 0,
+            height: 0,
+            scale: 1,
+            configured: false,
+        });
+    }
+
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        // Surfaces whose output vanished get a `closed` event from the compositor.
+    }
+}
+
+impl LayerShellHandler for Saver {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        self.surfaces.retain(|s| s.layer.wl_surface() != layer.wl_surface());
+        if self.surfaces.is_empty() {
+            self.exit = true;
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        if let Some(s) = self.find_surface(layer.wl_surface()) {
+            let (w, h) = configure.new_size;
+            if (s.width, s.height) != (w, h) {
+                s.reset_buffers();
+            }
+            s.width = w;
+            s.height = h;
+            s.configured = true;
+        }
+        self.draw_by_surface(layer.wl_surface());
+    }
+}
+
+impl CompositorHandler for Saver {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
+        let new_scale = new_factor.max(1);
+        let mut changed = false;
+        if let Some(s) = self.find_surface(surface) {
+            if s.scale != new_scale {
+                s.scale = new_scale;
+                s.reset_buffers();
+                changed = true;
+            }
+        }
+        if changed {
+            self.draw_by_surface(surface);
+        }
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl ShmHandler for Saver {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input: any key press, mouse movement, click or scroll ends the screensaver.
+// ---------------------------------------------------------------------------
+
+impl SeatHandler for Saver {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        match capability {
+            Capability::Keyboard if self.seat_devices_mut(&seat).keyboard.is_none() => {
+                let kb = self.seat_state.get_keyboard(qh, &seat, None).ok();
+                self.seat_devices_mut(&seat).keyboard = kb;
+            }
+            Capability::Pointer if self.seat_devices_mut(&seat).pointer.is_none() => {
+                let ptr = self.seat_state.get_pointer(qh, &seat).ok();
+                self.seat_devices_mut(&seat).pointer = ptr;
+            }
+            Capability::Touch if self.seat_devices_mut(&seat).touch.is_none() => {
+                let touch = self.seat_state.get_touch(qh, &seat).ok();
+                self.seat_devices_mut(&seat).touch = touch;
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        let Some(devices) = self.seats.iter_mut().find(|s| s.seat == seat) else {
+            return;
+        };
+        match capability {
+            Capability::Keyboard => {
+                if let Some(k) = devices.keyboard.take() {
+                    k.release();
+                }
+            }
+            Capability::Pointer => {
+                if let Some(p) = devices.pointer.take() {
+                    p.release();
+                }
+            }
+            Capability::Touch => {
+                if let Some(t) = devices.touch.take() {
+                    t.release();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if let Some(idx) = self.seats.iter().position(|s| s.seat == seat) {
+            self.seats.swap_remove(idx).release_all();
+        }
+    }
+}
+
+impl KeyboardHandler for Saver {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+    }
+
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+        self.quit_on_input();
+    }
+
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: Modifiers,
+        _: RawModifiers,
+        _: u32,
+    ) {
+    }
+}
+
+impl PointerHandler for Saver {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            match event.kind {
+                // Hide the cursor while the screensaver is up.
+                PointerEventKind::Enter { serial } => pointer.set_cursor(serial, None, 0, 0),
+                PointerEventKind::Motion { .. }
+                | PointerEventKind::Press { .. }
+                | PointerEventKind::Axis { .. } => self.quit_on_input(),
+                PointerEventKind::Leave { .. } | PointerEventKind::Release { .. } => {}
+            }
+        }
+    }
+}
+
+impl TouchHandler for Saver {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        _: wl_surface::WlSurface,
+        _: i32,
+        _: (f64, f64),
+    ) {
+        self.quit_on_input();
+    }
+
+    fn up(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        _: i32,
+    ) {
+    }
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: i32,
+        _: (f64, f64),
+    ) {
+    }
+
+    fn shape(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: i32,
+        _: f64,
+        _: f64,
+    ) {
+    }
+
+    fn orientation(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: i32,
+        _: f64,
+    ) {
+    }
+
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {}
+}
+
+smithay_client_toolkit::delegate_dispatch2!(Saver);
+delegate_registry!(Saver);
+
+impl ProvidesRegistryState for Saver {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
