@@ -78,11 +78,7 @@ impl Config {
             None => "# night_dim = 0.35".to_string(),
         };
         let night_hours = clock::format_night_hours(self.night_hours.unwrap_or_default());
-        let seconds = match self.seconds.unwrap_or(SecondsStyle::Bar) {
-            SecondsStyle::Bar => "bar",
-            SecondsStyle::Digits => "digits",
-            SecondsStyle::Off => "off",
-        };
+        let seconds = self.seconds.unwrap_or(SecondsStyle::Bar).as_str();
         let twelve_hour = self.twelve_hour.unwrap_or(false);
         let date = self.date.unwrap_or(true);
         let date_format =
@@ -119,7 +115,7 @@ brightness = {brightness}
 {night_dim_line}
 night_hours = \"{night_hours}\"
 
-# How to display seconds: \"bar\", \"digits\", or \"off\".
+# How to display seconds: \"bar\", \"digits\", \"flip\", or \"off\".
 seconds = \"{seconds}\"
 
 # Use a 12-hour clock with an AM/PM label.
@@ -331,8 +327,9 @@ fn parse_seconds(val: &str) -> Result<SecondsStyle, String> {
     match val.trim().to_ascii_lowercase().as_str() {
         "bar" => Ok(SecondsStyle::Bar),
         "digits" => Ok(SecondsStyle::Digits),
+        "flip" => Ok(SecondsStyle::Flip),
         "off" => Ok(SecondsStyle::Off),
-        _ => Err(format!("expected 'bar', 'digits', or 'off', got '{val}'")),
+        _ => Err(format!("expected 'bar', 'digits', 'flip', or 'off', got '{val}'")),
     }
 }
 
@@ -494,6 +491,13 @@ mod tests {
         for face in [ClockFace::SevenSeg, ClockFace::Minimal, ClockFace::Analog, ClockFace::Flip] {
             let round = parse(&Config { face: Some(face), ..Config::default() }.to_toml()).unwrap();
             assert_eq!(round.face, Some(face));
+        }
+        for seconds in
+            [SecondsStyle::Bar, SecondsStyle::Digits, SecondsStyle::Flip, SecondsStyle::Off]
+        {
+            let round =
+                parse(&Config { seconds: Some(seconds), ..Config::default() }.to_toml()).unwrap();
+            assert_eq!(round.seconds, Some(seconds));
         }
     }
 

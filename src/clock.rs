@@ -57,10 +57,65 @@ impl ClockFace {
 pub enum SecondsStyle {
     /// A thin progress bar under the clock.
     Bar,
-    /// Small seven-segment digits under the clock.
+    /// Small digits under the clock.
     Digits,
+    /// A miniature animated split-flap seconds card.
+    Flip,
     /// Don't show seconds.
     Off,
+}
+
+impl SecondsStyle {
+    /// Canonical lowercase name used in CLI, config files, and UI labels.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bar => "bar",
+            Self::Digits => "digits",
+            Self::Flip => "flip",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Active split-flap transition for a single card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlipTransition {
+    /// Previous numeric value shown before the flip completes.
+    pub from: u32,
+    /// Normalized animation progress in `0.0..=1.0`.
+    pub progress: f32,
+}
+
+/// Per-frame animation state passed to [`render_frame_animated`].
+#[derive(Clone, Copy, Debug)]
+pub struct RenderState {
+    /// Fade-in factor in `0.0..=1.0`.
+    pub fade: f32,
+    /// Normalized OLED drift offset in `[-1.0, 1.0]` per axis.
+    /// `(0.0, 0.0)` keeps the clock strictly centered.
+    pub drift: (f32, f32),
+    /// Seconds within the current minute including fractional part (`0.0..60.0`).
+    pub sec_frac: f32,
+    /// Optional active flip transition for the hour card.
+    pub hour_flip: Option<FlipTransition>,
+    /// Optional active flip transition for the minute card.
+    pub minute_flip: Option<FlipTransition>,
+    /// Optional active flip transition for the seconds flip card.
+    pub second_flip: Option<FlipTransition>,
+}
+
+impl RenderState {
+    /// Centered, non-animating snapshot anchored at `now`.
+    pub fn steady(now: DateTime<Local>, fade: f32) -> Self {
+        Self {
+            fade,
+            drift: (0.0, 0.0),
+            sec_frac: now.second() as f32 + now.nanosecond() as f32 / 1_000_000_000.0,
+            hour_flip: None,
+            minute_flip: None,
+            second_flip: None,
+        }
+    }
 }
 
 /// Local time window `[start, end)` during which `night_dim` applies.
@@ -218,6 +273,16 @@ pub fn validate_date_format(s: &str) -> Result<String, String> {
     }
 }
 
+/// Parse a flip-animation progress override in `0.0..=1.0` (used by `preview`).
+pub fn parse_unit_float(s: &str) -> Result<f32, String> {
+    let v: f32 =
+        s.trim().parse().map_err(|_| format!("expected a number in 0.0..=1.0, got '{s}'"))?;
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err(format!("value must be between 0.0 and 1.0, got '{s}'"));
+    }
+    Ok(v)
+}
+
 /// Parse a brightness multiplier in `0.05..=1.0`.
 pub fn parse_brightness(s: &str) -> Result<f32, String> {
     let v: f32 =
@@ -298,6 +363,8 @@ const GRID_UNITS: f32 = 4.0 * DIGIT_W + COLON_W + 4.0 * GAP;
 /// segment thickness). Many thin steps avoid visible banding.
 const GLOW_STEPS: [f32; 6] = [1.25, 1.45, 1.65, 1.85, 2.05, 2.25];
 const GLOW_ALPHA: u8 = 9;
+/// Maximum horizontal/vertical drift as a fraction of the screen dimension.
+const DRIFT_FRACTION: f32 = 0.028;
 /// Faint alpha for unlit ("ghost") segments and track lines so they stay subtle on dark displays.
 const GHOST_ALPHA: u8 = 5;
 const BAR_TRACK_ALPHA: u8 = 18;
@@ -313,13 +380,23 @@ pub fn render(pm: &mut Pixmap, now: DateTime<Local>, style: &ClockStyle) {
 
 /// Draw one frame of the clock onto `pm`, cleared to the background first.
 ///
-/// * `fade`    – fade-in factor in `0.0..=1.0`
-/// * `battery` – optional preformatted battery label (e.g. `"82% · CHARGING"`)
+/// Uses a centered, steady [`RenderState`] (no drift offset or mid-flip frame).
 pub fn render_frame(
     pm: &mut Pixmap,
     now: DateTime<Local>,
     style: &ClockStyle,
     fade: f32,
+    battery: Option<&str>,
+) {
+    render_frame_animated(pm, now, style, &RenderState::steady(now, fade), battery);
+}
+
+/// Draw one frame of the clock onto `pm` with live animation state.
+pub fn render_frame_animated(
+    pm: &mut Pixmap,
+    now: DateTime<Local>,
+    style: &ClockStyle,
+    state: &RenderState,
     battery: Option<&str>,
 ) {
     let bg = style.background;
@@ -331,7 +408,7 @@ pub fn render_frame(
     }
 
     let night = style.night_dim.filter(|_| style.night_hours.contains(&now)).unwrap_or(1.0);
-    let fg = effective_color(style.color, bg, style.brightness * night * fade);
+    let fg = effective_color(style.color, bg, style.brightness * night * state.fade);
 
     let face = text::font();
     let hour = if style.twelve_hour {
@@ -344,6 +421,7 @@ pub fn render_frame(
     };
     let minute = now.minute();
     let second = now.second();
+    let sec_frac = state.sec_frac.clamp(0.0, 59.999);
 
     let date = style
         .date_format
@@ -352,8 +430,21 @@ pub fn render_frame(
         .filter(|s| !s.trim().is_empty());
     let battery = if style.show_battery { battery.filter(|s| !s.trim().is_empty()) } else { None };
 
-    let frame =
-        FrameData { w, h, now, hour, minute, second, fg, date, battery, face: &face, style };
+    let frame = FrameData {
+        w,
+        h,
+        now,
+        hour,
+        minute,
+        second,
+        sec_frac,
+        fg,
+        date,
+        battery,
+        face: &face,
+        style,
+        state,
+    };
     match style.face {
         ClockFace::SevenSeg => render_seven_seg(pm, &frame),
         ClockFace::Minimal => render_minimal(pm, &frame),
@@ -369,11 +460,13 @@ struct FrameData<'a> {
     hour: u32,
     minute: u32,
     second: u32,
+    sec_frac: f32,
     fg: [u8; 3],
     date: Option<String>,
     battery: Option<&'a str>,
     face: &'a Face<'static>,
     style: &'a ClockStyle,
+    state: &'a RenderState,
 }
 
 impl FrameData<'_> {
@@ -381,11 +474,19 @@ impl FrameData<'_> {
         let mut cx = self.w / 2.0;
         let mut top = (self.h - block_h) / 2.0;
         if self.style.drift {
-            let m = (self.now.hour() * 60 + self.minute) as f32;
-            cx += (m * 0.91).sin() * self.w * 0.04;
-            top += (m * 0.57).cos() * self.h * 0.04;
+            cx += self.state.drift.0.clamp(-1.0, 1.0) * self.w * DRIFT_FRACTION;
+            top += self.state.drift.1.clamp(-1.0, 1.0) * self.h * DRIFT_FRACTION;
         }
         (cx, top)
+    }
+
+    fn colon_alpha(&self) -> u8 {
+        if !self.style.pulse_colon {
+            return 255;
+        }
+        // Smooth raised-cosine pulse: full brightness on even seconds, dimmed on odd seconds.
+        let wave = 0.5 + 0.5 * (self.sec_frac * std::f32::consts::PI).cos();
+        (COLON_DIM_ALPHA as f32 + (255.0 - COLON_DIM_ALPHA as f32) * wave).round() as u8
     }
 
     fn footer_metrics(&self, dh: f32, outer_w: f32, cap: f32) -> FooterMetrics {
@@ -458,14 +559,22 @@ struct FooterMetrics {
     extra_h: f32,
 }
 
-fn draw_seconds_bar(pm: &mut Pixmap, x0: f32, x1: f32, y: f32, bar_h: f32, fg: [u8; 3], sec: u32) {
+fn draw_seconds_bar(
+    pm: &mut Pixmap,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    bar_h: f32,
+    fg: [u8; 3],
+    sec_frac: f32,
+) {
     let r = bar_h / 2.0;
     let (a, b) = (x0 + r, x1 - r);
     let cy = y + r;
     let stroke = Stroke { width: bar_h, line_cap: LineCap::Round, ..Stroke::default() };
     stroke_line(pm, (a, cy), (b, cy), &paint_rgba(fg, BAR_TRACK_ALPHA), &stroke);
-    if sec > 0 {
-        let fill_to = a + (b - a) * sec as f32 / 60.0;
+    if sec_frac > 0.01 {
+        let fill_to = a + (b - a) * (sec_frac / 60.0).clamp(0.0, 1.0);
         stroke_line(pm, (a, cy), (fill_to, cy), &paint_rgba(fg, 215), &stroke);
     }
 }
@@ -483,12 +592,15 @@ fn render_seven_seg(pm: &mut Pixmap, f: &FrameData<'_>) {
     let fm = f.footer_metrics(dh, outer_w, cap);
     let bar_h = (dh * 0.018).max(2.0);
     let sec_h = dh * 0.26;
+    let sec_flip_h = dh * 0.36;
+    let sec_flip_w = sec_flip_h * 1.18;
     let gap_clock = dh * 0.24;
 
     let mut block_h = dh + fm.extra_h;
     match style.seconds {
         SecondsStyle::Bar => block_h += gap_clock + bar_h,
         SecondsStyle::Digits => block_h += gap_clock + sec_h + t,
+        SecondsStyle::Flip => block_h += gap_clock + sec_flip_h,
         SecondsStyle::Off => {}
     }
 
@@ -501,13 +613,13 @@ fn render_seven_seg(pm: &mut Pixmap, f: &FrameData<'_>) {
     let digits =
         [lead, Some((f.hour % 10) as u8), Some((f.minute / 10) as u8), Some((f.minute % 10) as u8)];
 
+    let colon_alpha = f.colon_alpha();
     let mut x = left;
     for (i, d) in digits.iter().enumerate() {
         draw_digit(pm, (x, top), dh, *d, f.fg, ts, style.glow);
         x += (DIGIT_W + GAP) * dh;
         if i == 1 {
-            let on = !style.pulse_colon || f.second % 2 == 0;
-            draw_colon(pm, (x + COLON_W * dh / 2.0, top), dh, f.fg, ts, style.glow, on);
+            draw_colon(pm, (x + COLON_W * dh / 2.0, top), dh, f.fg, ts, style.glow, colon_alpha);
             x += (COLON_W + GAP) * dh;
         }
     }
@@ -528,7 +640,15 @@ fn render_seven_seg(pm: &mut Pixmap, f: &FrameData<'_>) {
     match style.seconds {
         SecondsStyle::Bar => {
             y += gap_clock;
-            draw_seconds_bar(pm, left - t / 2.0, left + grid_w + t / 2.0, y, bar_h, f.fg, f.second);
+            draw_seconds_bar(
+                pm,
+                left - t / 2.0,
+                left + grid_w + t / 2.0,
+                y,
+                bar_h,
+                f.fg,
+                f.sec_frac,
+            );
             y += bar_h;
         }
         SecondsStyle::Digits => {
@@ -540,6 +660,23 @@ fn render_seven_seg(pm: &mut Pixmap, f: &FrameData<'_>) {
             let nx = sx + (DIGIT_W + GAP) * sec_h;
             draw_digit(pm, (nx, y), sec_h, Some((f.second % 10) as u8), f.fg, ts, false);
             y += sec_h + t;
+        }
+        SecondsStyle::Flip => {
+            y += gap_clock;
+            draw_flip_card(
+                pm,
+                (cx - sec_flip_w / 2.0, y),
+                (sec_flip_w, sec_flip_h),
+                f.second,
+                true,
+                f.state.second_flip,
+                f.fg,
+                style.background,
+                f.face,
+                cap,
+                None,
+            );
+            y += sec_flip_h;
         }
         SecondsStyle::Off => {}
     }
@@ -565,12 +702,15 @@ fn render_minimal(pm: &mut Pixmap, f: &FrameData<'_>) {
     let fm = f.footer_metrics(cap_h * 1.05, outer_w, cap);
     let bar_h = (cap_h * 0.018).max(2.0);
     let sec_size = main_size * 0.24;
+    let sec_flip_h = cap_h * 0.38;
+    let sec_flip_w = sec_flip_h * 1.18;
     let gap_clock = cap_h * 0.22;
 
     let mut block_h = cap_h + fm.extra_h;
     match style.seconds {
         SecondsStyle::Bar => block_h += gap_clock + bar_h,
         SecondsStyle::Digits => block_h += gap_clock + sec_size * cap,
+        SecondsStyle::Flip => block_h += gap_clock + sec_flip_h,
         SecondsStyle::Off => {}
     }
 
@@ -583,8 +723,7 @@ fn render_minimal(pm: &mut Pixmap, f: &FrameData<'_>) {
     let gap = tracking * main_size;
 
     let solid = paint_rgba(f.fg, 245);
-    let colon_alpha = if !style.pulse_colon || f.second % 2 == 0 { 245 } else { COLON_DIM_ALPHA };
-    let colon_paint = paint_rgba(f.fg, colon_alpha);
+    let colon_paint = paint_rgba(f.fg, f.colon_alpha().min(245));
 
     text::draw(
         pm,
@@ -625,7 +764,7 @@ fn render_minimal(pm: &mut Pixmap, f: &FrameData<'_>) {
     match style.seconds {
         SecondsStyle::Bar => {
             y += gap_clock;
-            draw_seconds_bar(pm, left, right_x, y, bar_h, f.fg, f.second);
+            draw_seconds_bar(pm, left, right_x, y, bar_h, f.fg, f.sec_frac);
             y += bar_h;
         }
         SecondsStyle::Digits => {
@@ -644,6 +783,23 @@ fn render_minimal(pm: &mut Pixmap, f: &FrameData<'_>) {
                     paint: &paint,
                 },
             );
+        }
+        SecondsStyle::Flip => {
+            y += gap_clock;
+            draw_flip_card(
+                pm,
+                (cx - sec_flip_w / 2.0, y),
+                (sec_flip_w, sec_flip_h),
+                f.second,
+                true,
+                f.state.second_flip,
+                f.fg,
+                style.background,
+                f.face,
+                cap,
+                None,
+            );
+            y += sec_flip_h;
         }
         SecondsStyle::Off => {}
     }
@@ -708,29 +864,56 @@ fn render_analog(pm: &mut Pixmap, f: &FrameData<'_>) {
         );
     }
 
-    if style.seconds == SecondsStyle::Digits {
-        let s_str = format!("{:02}", f.second);
-        let paint = paint_rgba(f.fg, 175);
-        text::draw(
-            pm,
-            f.face,
-            &s_str,
-            (cx, cy + r * 0.42 + r * 0.055),
-            &TextStyle { size: r * 0.16, tracking: 0.18, anchor: Anchor::Center, paint: &paint },
-        );
+    match style.seconds {
+        SecondsStyle::Digits => {
+            let s_str = format!("{:02}", f.second);
+            let paint = paint_rgba(f.fg, 175);
+            text::draw(
+                pm,
+                f.face,
+                &s_str,
+                (cx, cy + r * 0.42 + r * 0.055),
+                &TextStyle {
+                    size: r * 0.16,
+                    tracking: 0.18,
+                    anchor: Anchor::Center,
+                    paint: &paint,
+                },
+            );
+        }
+        SecondsStyle::Flip => {
+            let sh = (r * 0.32).max(10.0);
+            let sw = sh * 1.18;
+            draw_flip_card(
+                pm,
+                (cx - sw / 2.0, cy + r * 0.44 - sh / 2.0),
+                (sw, sh),
+                f.second,
+                true,
+                f.state.second_flip,
+                f.fg,
+                style.background,
+                f.face,
+                cap,
+                None,
+            );
+        }
+        SecondsStyle::Bar | SecondsStyle::Off => {}
     }
 
     // Hour hand (continuous sweep across the hour).
-    let hour_angle = (((f.hour % 12) as f32) + f.minute as f32 / 60.0) / 12.0 * TAU - FRAC_PI_2;
+    let hour_angle = (((f.hour % 12) as f32) + (f.minute as f32 + f.sec_frac / 60.0) / 60.0) / 12.0
+        * TAU
+        - FRAC_PI_2;
     draw_hand(pm, (cx, cy), hour_angle, r * 0.50, r * 0.11, (r * 0.050).max(1.5), f.fg, 240);
 
     // Minute hand (continuous sweep across the minute).
-    let min_angle = (f.minute as f32 + f.second as f32 / 60.0) / 60.0 * TAU - FRAC_PI_2;
+    let min_angle = (f.minute as f32 + f.sec_frac / 60.0) / 60.0 * TAU - FRAC_PI_2;
     draw_hand(pm, (cx, cy), min_angle, r * 0.74, r * 0.13, (r * 0.032).max(1.2), f.fg, 250);
 
-    // Thin sweep second hand when seconds = Bar.
+    // Continuous mechanical sweep second hand when seconds = Bar.
     if style.seconds == SecondsStyle::Bar {
-        let sec_angle = (f.second as f32 / 60.0) * TAU - FRAC_PI_2;
+        let sec_angle = (f.sec_frac / 60.0) * TAU - FRAC_PI_2;
         draw_hand(pm, (cx, cy), sec_angle, r * 0.82, r * 0.22, (r * 0.014).max(1.0), f.fg, 215);
     }
 
@@ -789,23 +972,35 @@ fn render_flip(pm: &mut Pixmap, f: &FrameData<'_>) {
     let mut block_h = ch + fm.extra_h;
     match style.seconds {
         SecondsStyle::Bar => block_h += gap_clock + bar_h,
-        SecondsStyle::Digits => block_h += gap_clock + sec_h,
+        SecondsStyle::Digits | SecondsStyle::Flip => block_h += gap_clock + sec_h,
         SecondsStyle::Off => {}
     }
 
     let (cx, top) = f.anchor(block_h);
     let left = cx - outer_w / 2.0;
 
-    let h_str = if style.twelve_hour { format!("{}", f.hour) } else { format!("{:02}", f.hour) };
-    let m_str = format!("{:02}", f.minute);
     let ampm = style.twelve_hour.then(|| if f.now.hour() < 12 { "AM" } else { "PM" });
 
-    draw_flip_card(pm, (left, top), (cw, ch), &h_str, f.fg, style.background, f.face, cap, ampm);
+    draw_flip_card(
+        pm,
+        (left, top),
+        (cw, ch),
+        f.hour,
+        !style.twelve_hour,
+        f.state.hour_flip,
+        f.fg,
+        style.background,
+        f.face,
+        cap,
+        ampm,
+    );
     draw_flip_card(
         pm,
         (left + cw + card_gap, top),
         (cw, ch),
-        &m_str,
+        f.minute,
+        true,
+        f.state.minute_flip,
         f.fg,
         style.background,
         f.face,
@@ -817,17 +1012,32 @@ fn render_flip(pm: &mut Pixmap, f: &FrameData<'_>) {
     match style.seconds {
         SecondsStyle::Bar => {
             y += gap_clock;
-            draw_seconds_bar(pm, left, left + outer_w, y, bar_h, f.fg, f.second);
+            draw_seconds_bar(pm, left, left + outer_w, y, bar_h, f.fg, f.sec_frac);
             y += bar_h;
         }
         SecondsStyle::Digits => {
             y += gap_clock;
             let s_str = format!("{:02}", f.second);
+            let paint = paint_rgba(f.fg, 205);
+            let size = sec_h * 0.78;
+            text::draw(
+                pm,
+                f.face,
+                &s_str,
+                (cx, y + sec_h / 2.0 + (size * cap) / 2.0),
+                &TextStyle { size, tracking: 0.22, anchor: Anchor::Center, paint: &paint },
+            );
+            y += sec_h;
+        }
+        SecondsStyle::Flip => {
+            y += gap_clock;
             draw_flip_card(
                 pm,
                 (cx - sec_w / 2.0, y),
                 (sec_w, sec_h),
-                &s_str,
+                f.second,
+                true,
+                f.state.second_flip,
                 f.fg,
                 style.background,
                 f.face,
@@ -842,12 +1052,119 @@ fn render_flip(pm: &mut Pixmap, f: &FrameData<'_>) {
     f.draw_labels(pm, cx, y, cap, &fm);
 }
 
+/// Render a single split-flap card into an isolated pixmap so upper/lower halves
+/// can be split cleanly and animated without overlapping rounded-rect artifacts.
+#[allow(clippy::too_many_arguments)]
+fn render_card_pixmap(
+    w: u32,
+    h: u32,
+    label: &str,
+    fg: [u8; 3],
+    bg: [u8; 3],
+    face: &Face<'static>,
+    cap: f32,
+    corner_badge: Option<&str>,
+) -> Option<Pixmap> {
+    let mut card_pm = Pixmap::new(w, h)?;
+    let (wf, hf) = (w as f32, h as f32);
+    let radius = (hf * 0.085).min(wf * 0.14);
+    let mid_y = (h / 2) as usize;
+
+    let top_fill = effective_color(fg, bg, 0.088);
+    let bot_fill = effective_color(fg, bg, 0.052);
+    let card_path = rounded_rect_path(0.0, 0.0, wf, hf, radius)?;
+
+    // Fill once with top_fill, then subtly darken pixels below the hinge line in place.
+    card_pm.fill_path(
+        &card_path,
+        &paint_rgba(top_fill, 255),
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+    let px = card_pm.data_mut();
+    for y in mid_y..h as usize {
+        let row = y * w as usize * 4;
+        for x in 0..w as usize {
+            let i = row + x * 4;
+            if px[i + 3] > 0 {
+                // Preserve anti-aliased edge alpha while tinting RGB to bot_fill.
+                let a = px[i + 3] as f32 / 255.0;
+                px[i] = (bot_fill[0] as f32 * a).round() as u8;
+                px[i + 1] = (bot_fill[1] as f32 * a).round() as u8;
+                px[i + 2] = (bot_fill[2] as f32 * a).round() as u8;
+            }
+        }
+    }
+
+    let border = Stroke { width: (hf * 0.008).max(1.0), ..Stroke::default() };
+    card_pm.stroke_path(&card_path, &paint_rgba(fg, 30), &border, Transform::identity(), None);
+
+    if let Some(badge) = corner_badge {
+        let paint = paint_rgba(fg, 165);
+        text::draw(
+            &mut card_pm,
+            face,
+            badge,
+            (wf * 0.17, hf * 0.145),
+            &TextStyle { size: hf * 0.09, tracking: 0.16, anchor: Anchor::Center, paint: &paint },
+        );
+    }
+
+    let tracking = 0.02;
+    // Size against two digits so single-digit 12-hour hours match the minute card's cap height.
+    let ref_w = text::measure(face, "00", 1.0, tracking).max(0.001);
+    let unit_w = text::measure(face, label, 1.0, tracking).max(ref_w);
+    let font_size = (hf * 0.72).min(wf * 0.84 / unit_w);
+    let baseline = hf / 2.0 + (font_size * cap) / 2.0;
+    let digit_paint = paint_rgba(fg, 245);
+    text::draw(
+        &mut card_pm,
+        face,
+        label,
+        (wf / 2.0, baseline),
+        &TextStyle { size: font_size, tracking, anchor: Anchor::Center, paint: &digit_paint },
+    );
+    Some(card_pm)
+}
+
+fn slice_card_half(src: &Pixmap, y_start: u32, y_end: u32) -> Option<Pixmap> {
+    let h = y_end.saturating_sub(y_start);
+    if h == 0 {
+        return None;
+    }
+    let w = src.width();
+    let mut dst = Pixmap::new(w, h)?;
+    let row_bytes = (w as usize) * 4;
+    let start = (y_start as usize) * row_bytes;
+    let end = (y_end as usize) * row_bytes;
+    dst.data_mut().copy_from_slice(&src.data()[start..end]);
+    Some(dst)
+}
+
+/// Shade a flap pixmap toward `bg` by `brightness` in `0.0..=1.0` to simulate lighting tilt.
+fn shade_pixmap(pm: &mut Pixmap, bg: [u8; 3], brightness: f32) {
+    let f = brightness.clamp(0.0, 1.0);
+    for px in pm.data_mut().chunks_exact_mut(4) {
+        if px[3] > 0 {
+            let a = px[3] as f32 / 255.0;
+            for c in 0..3 {
+                let unpre = px[c] as f32 / a;
+                let shaded = bg[c] as f32 + (unpre - bg[c] as f32) * f;
+                px[c] = (shaded * a).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_flip_card(
     pm: &mut Pixmap,
     origin: (f32, f32),
     size: (f32, f32),
-    label: &str,
+    value: u32,
+    pad_zero: bool,
+    flip: Option<FlipTransition>,
     fg: [u8; 3],
     bg: [u8; 3],
     face: &Face<'static>,
@@ -855,97 +1172,129 @@ fn draw_flip_card(
     corner_badge: Option<&str>,
 ) {
     let (x, y) = origin;
-    let (w, h) = size;
-    let radius = (h * 0.085).min(w * 0.14);
-    let mid_y = y + h / 2.0;
+    let cw = size.0.round().max(4.0) as u32;
+    let ch = size.1.round().max(4.0) as u32;
+    let mid_y = ch / 2;
+    let gap = ((ch as f32 * 0.022).round() as u32).max(2);
+    let top_end = mid_y.saturating_sub(gap / 2);
+    let bot_start = (mid_y + gap.div_ceil(2)).min(ch);
 
-    // Upper flap sits slightly brighter than the lower flap for physical depth on OLED black.
-    let top_fill = effective_color(fg, bg, 0.085);
-    let bot_fill = effective_color(fg, bg, 0.052);
-    if let Some(card) = rounded_rect_path(x, y, w, h, radius) {
-        pm.fill_path(
-            &card,
-            &paint_rgba(top_fill, 255),
-            FillRule::Winding,
-            Transform::identity(),
+    let fmt_val = |v: u32| if pad_zero { format!("{v:02}") } else { format!("{v}") };
+    let to_label = fmt_val(value);
+    let Some(to_pm) = render_card_pixmap(cw, ch, &to_label, fg, bg, face, cap, corner_badge) else {
+        return;
+    };
+
+    let active_flip = flip.filter(|fl| fl.from != value && fl.progress >= 0.0 && fl.progress < 1.0);
+    let from_pm = active_flip.and_then(|fl| {
+        let from_label = fmt_val(fl.from);
+        render_card_pixmap(cw, ch, &from_label, fg, bg, face, cap, corner_badge)
+    });
+
+    let blit = tiny_skia::PixmapPaint {
+        quality: tiny_skia::FilterQuality::Bilinear,
+        ..tiny_skia::PixmapPaint::default()
+    };
+
+    // 1. Static upper half shows the new value (revealed as old top flap folds away).
+    if let Some(top_half) = slice_card_half(&to_pm, 0, top_end) {
+        pm.draw_pixmap(0, 0, top_half.as_ref(), &blit, Transform::from_translate(x, y), None);
+    }
+
+    // 2. Static lower half shows the old value during the flip, or the new value at rest.
+    let bot_src = from_pm.as_ref().unwrap_or(&to_pm);
+    if let Some(mut bot_half) = slice_card_half(bot_src, bot_start, ch) {
+        // Cast shadow directly into `bot_half` so rounded corners clip it cleanly.
+        if let Some(fl) = active_flip {
+            let p = fl.progress.clamp(0.0, 1.0);
+            let bot_h = (ch - bot_start) as f32;
+            let (shadow_h, alpha) = if p < 0.5 {
+                let t = p * 2.0;
+                ((bot_h * (0.18 + 0.55 * t)).max(1.0), (115.0 * t).round() as u8)
+            } else {
+                let t = (p - 0.5) * 2.0;
+                let eased = 1.0 - (1.0 - t).powf(2.4);
+                (
+                    (bot_h * (0.75 * (1.0 - eased) + 0.05)).max(1.0),
+                    (130.0 * (1.0 - eased)).round() as u8,
+                )
+            };
+            if alpha > 0 {
+                let sw = cw as usize;
+                let rows = (shadow_h.round() as usize).min(bot_half.height() as usize);
+                let data = bot_half.data_mut();
+                let strength = alpha as f32 / 255.0;
+                for sy in 0..rows {
+                    let row = sy * sw * 4;
+                    let falloff = 1.0 - (sy as f32 / rows.max(1) as f32);
+                    let f = 1.0 - strength * falloff;
+                    for sx in 0..sw {
+                        let i = row + sx * 4;
+                        if data[i + 3] > 0 {
+                            let a = data[i + 3] as f32 / 255.0;
+                            for c in 0..3 {
+                                let unpre = data[i + c] as f32 / a;
+                                let shaded = bg[c] as f32 + (unpre - bg[c] as f32) * f;
+                                data[i + c] = (shaded * a).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pm.draw_pixmap(
+            0,
+            0,
+            bot_half.as_ref(),
+            &blit,
+            Transform::from_translate(x, y + bot_start as f32),
             None,
         );
-        if let Some(bot_clip) = rounded_rect_path(x, mid_y, w, h / 2.0, radius) {
-            pm.fill_path(
-                &bot_clip,
-                &paint_rgba(bot_fill, 255),
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
-        // Fill square top seam of lower half so the rounded corners only appear at bottom.
-        let mut seam_pb = PathBuilder::new();
-        seam_pb.move_to(x, mid_y);
-        seam_pb.line_to(x + w, mid_y);
-        seam_pb.line_to(x + w, (mid_y + radius).min(y + h));
-        seam_pb.line_to(x, (mid_y + radius).min(y + h));
-        seam_pb.close();
-        if let Some(seam) = seam_pb.finish() {
-            pm.fill_path(
-                &seam,
-                &paint_rgba(bot_fill, 255),
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
-        let border = Stroke { width: (h * 0.008).max(1.0), ..Stroke::default() };
-        pm.stroke_path(&card, &paint_rgba(fg, 30), &border, Transform::identity(), None);
     }
 
-    if let Some(badge) = corner_badge {
-        let paint = paint_rgba(fg, 165);
-        text::draw(
-            pm,
-            face,
-            badge,
-            (x + w * 0.17, y + h * 0.145),
-            &TextStyle { size: h * 0.09, tracking: 0.16, anchor: Anchor::Center, paint: &paint },
-        );
+    // 3. Moving physical flap (0..0.5: old top folds down; 0.5..1.0: new bottom swings flat).
+    if let (Some(fl), Some(from_pm)) = (active_flip, from_pm.as_ref()) {
+        let p = fl.progress.clamp(0.0, 1.0);
+        let hinge_y = y + mid_y as f32;
+        if p < 0.5 {
+            let t = p * 2.0; // 0 -> 1
+            let scale_y = (t * FRAC_PI_2).cos().max(0.02);
+            if let Some(mut flap) = slice_card_half(from_pm, 0, top_end) {
+                shade_pixmap(&mut flap, bg, 0.42 + 0.58 * scale_y);
+                let top_y = hinge_y - (gap / 2) as f32 - (top_end as f32 * scale_y);
+                let ts = Transform::from_scale(1.0, scale_y).post_translate(x, top_y);
+                pm.draw_pixmap(0, 0, flap.as_ref(), &blit, ts, None);
+            }
+        } else {
+            let t = (p - 0.5) * 2.0; // 0 -> 1
+            let eased = 1.0 - (1.0 - t).powf(2.4);
+            let scale_y = eased.max(0.02);
+            if let Some(mut flap) = slice_card_half(&to_pm, bot_start, ch) {
+                shade_pixmap(&mut flap, bg, 0.48 + 0.52 * eased);
+                let bot_y = y + bot_start as f32;
+                let ts = Transform::from_scale(1.0, scale_y).post_translate(x, bot_y);
+                pm.draw_pixmap(0, 0, flap.as_ref(), &blit, ts, None);
+            }
+        }
     }
 
-    let tracking = 0.02;
-    // Measure against two digits so single-digit 12-hour hours match the minute card's cap height.
-    let ref_w = text::measure(face, "00", 1.0, tracking).max(0.001);
-    let unit_w = text::measure(face, label, 1.0, tracking).max(ref_w);
-    let font_size = (h * 0.72).min(w * 0.84 / unit_w);
-    let baseline = mid_y + (font_size * cap) / 2.0;
-    let digit_paint = paint_rgba(fg, 245);
-    text::draw(
-        pm,
-        face,
-        label,
-        (x + w / 2.0, baseline),
-        &TextStyle { size: font_size, tracking, anchor: Anchor::Center, paint: &digit_paint },
-    );
-
-    // Split-flap center hinge line cutting cleanly across the card and digits.
-    let split_h = (h * 0.024).max(2.0);
-    let split_stroke = Stroke { width: split_h, ..Stroke::default() };
-    stroke_line(pm, (x, mid_y), (x + w, mid_y), &paint_rgba(bg, 255), &split_stroke);
-
-    // Tiny left/right hinge pins.
-    let pin_w = (w * 0.026).max(2.0);
-    let pin_h = (h * 0.075).max(3.0);
+    // 4. Tiny mechanical hinge pins anchoring left and right card edges.
+    let pin_w = (cw as f32 * 0.024).max(2.0);
+    let pin_h = (ch as f32 * 0.072).max(3.0);
     let pin_stroke = Stroke { width: pin_w, line_cap: LineCap::Round, ..Stroke::default() };
-    let pin_paint = paint_rgba(fg, 36);
+    let pin_paint = paint_rgba(fg, 40);
+    let mid_yf = y + mid_y as f32;
     stroke_line(
         pm,
-        (x + pin_w, mid_y - pin_h / 2.0),
-        (x + pin_w, mid_y + pin_h / 2.0),
+        (x + pin_w * 0.9, mid_yf - pin_h / 2.0),
+        (x + pin_w * 0.9, mid_yf + pin_h / 2.0),
         &pin_paint,
         &pin_stroke,
     );
     stroke_line(
         pm,
-        (x + w - pin_w, mid_y - pin_h / 2.0),
-        (x + w - pin_w, mid_y + pin_h / 2.0),
+        (x + cw as f32 - pin_w * 0.9, mid_yf - pin_h / 2.0),
+        (x + cw as f32 - pin_w * 0.9, mid_yf + pin_h / 2.0),
         &pin_paint,
         &pin_stroke,
     );
@@ -1058,7 +1407,7 @@ fn draw_digit(
     }
 }
 
-/// Two dots, centred horizontally on `origin.0`. When `on` is false they are dimmed.
+/// Two dots, centred horizontally on `origin.0`. `alpha` controls pulse brightness.
 fn draw_colon(
     pm: &mut Pixmap,
     origin: (f32, f32),
@@ -1066,15 +1415,16 @@ fn draw_colon(
     color: [u8; 3],
     ts: Transform,
     glow: bool,
-    on: bool,
+    alpha: u8,
 ) {
     let (cx, y) = origin;
     let r = THICKNESS * h * 0.62;
-    let core = paint_rgba(color, if on { 255 } else { COLON_DIM_ALPHA });
-    let glow_paint = paint_rgba(color, GLOW_ALPHA);
+    let core = paint_rgba(color, alpha);
+    let glow_alpha = ((GLOW_ALPHA as f32) * (alpha as f32 / 255.0)).round() as u8;
+    let glow_paint = paint_rgba(color, glow_alpha);
     for frac in [0.30_f32, 0.70] {
         let cy = y + h * frac;
-        if glow && on {
+        if glow && glow_alpha > 0 {
             for mult in GLOW_STEPS {
                 if let Some(path) = PathBuilder::from_circle(cx, cy, r * mult * 1.1) {
                     pm.fill_path(&path, &glow_paint, FillRule::Winding, ts, None);
@@ -1170,7 +1520,9 @@ mod tests {
         let now = Local::now();
         for face in [ClockFace::SevenSeg, ClockFace::Minimal, ClockFace::Analog, ClockFace::Flip] {
             for (w, h) in [(1, 1), (10, 10), (300, 2000), (1280, 720)] {
-                for seconds in [SecondsStyle::Bar, SecondsStyle::Digits, SecondsStyle::Off] {
+                for seconds in
+                    [SecondsStyle::Bar, SecondsStyle::Digits, SecondsStyle::Flip, SecondsStyle::Off]
+                {
                     for twelve_hour in [false, true] {
                         for date in [None, Some(DEFAULT_DATE_FORMAT.to_string())] {
                             let style = ClockStyle {
@@ -1211,5 +1563,53 @@ mod tests {
         assert_ne!(analog.data(), blank.data());
         assert_ne!(flip.data(), blank.data());
         assert_ne!(analog.data(), flip.data());
+    }
+
+    #[test]
+    fn flip_animation_produces_distinct_mid_transition_frames() {
+        let when = parse_local_datetime("2026-12-24 21:47:42").unwrap();
+        let style = ClockStyle {
+            face: ClockFace::Flip,
+            seconds: SecondsStyle::Flip,
+            drift: false,
+            ..ClockStyle::default()
+        };
+        let mut frames = Vec::new();
+        for p in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            let mut pm = Pixmap::new(640, 360).unwrap();
+            let mut rs = RenderState::steady(when, 1.0);
+            rs.minute_flip = Some(FlipTransition { from: 46, progress: p });
+            rs.second_flip = Some(FlipTransition { from: 41, progress: p });
+            render_frame_animated(&mut pm, when, &style, &rs, None);
+            frames.push(pm.data().to_vec());
+        }
+        assert_ne!(frames[0], frames[1]);
+        assert_ne!(frames[1], frames[2]);
+        assert_ne!(frames[2], frames[3]);
+        assert_ne!(frames[3], frames[4]);
+        assert_ne!(frames[0], frames[4]);
+    }
+
+    #[test]
+    fn steady_render_is_horizontally_centered_even_with_drift_enabled() {
+        let when = parse_local_datetime("2026-12-24 21:47:42").unwrap();
+        for face in [ClockFace::SevenSeg, ClockFace::Minimal, ClockFace::Analog, ClockFace::Flip] {
+            let style = ClockStyle { face, drift: true, ..ClockStyle::default() };
+            let mut pm = Pixmap::new(800, 450).unwrap();
+            render(&mut pm, when, &style);
+            let data = pm.data();
+            let (mut min_x, mut max_x) = (800usize, 0usize);
+            for y in 0..450usize {
+                for x in 0..800usize {
+                    let i = (y * 800 + x) * 4;
+                    if data[i] > 4 || data[i + 1] > 4 || data[i + 2] > 4 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                    }
+                }
+            }
+            let center_err = ((min_x + max_x) as f32 / 2.0 - 399.5).abs();
+            assert!(center_err <= 1.0, "{:?} off-center by {center_err} px", face);
+        }
     }
 }

@@ -23,7 +23,7 @@ brightness = 1.0
 # night_dim = 0.35
 night_hours = "22:00-07:00"
 
-# How to display seconds: "bar", "digits", or "off".
+# How to display seconds: "bar", "digits", "flip", or "off".
 seconds = "bar"
 
 # Use a 12-hour clock with an AM/PM label.

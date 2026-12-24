@@ -18,6 +18,25 @@ All notable changes are documented here. The format follows
   rendering on fractional display scales (e.g. 125%, 150%, 175%), falling back to integer
   `wl_surface::set_buffer_scale` on compositors without both protocols.
 - Added `analog` and `flip` screenshots to `docs/screenshots/` and `README.md`.
+- Added `--seconds flip` (`seconds = "flip"`), a miniature animated split-flap seconds card
+  available across all four clock faces.
+- Added `--flip-progress <0.0..1.0>` to `waysaver preview` for inspecting mid-flip frames.
+
+### Fixed
+- Centered all clock faces at launch: `waysaver preview` and the opening frame of
+  `waysaver show` now start at exact drift offset `(0, 0)` instead of jumping off-center
+  based on the current wall-clock minute (`drift` now glides smoothly in a continuous
+  Lissajous curve around center over time).
+- Rebuilt `flip` card rendering using isolated top/bottom card halves with a real physical
+  hinge gap, shadow casting, tilt darkening, and 60 fps split-flap animation instead of
+  stacking a second rounded rectangle over the card.
+
+### Changed
+- Upgraded animations across all faces: 550 ms ease-out fade-in, continuous mechanical
+  sweep second hand on `analog`, gliding sub-second progress bar on `bar`, smooth
+  raised-cosine breathing colon on `seven-seg`/`minimal`, and smart 60/30/1 Hz frame pacing.
+- Refreshed centered `README.md` screenshots (`amber`, `ice-12h`, `rose-digits`,
+  `white-minimal`).
 - Interactive `waysaver setup` launch at the end of `packaging/install.sh` when running in
   a terminal (`--no-setup` to skip).
 

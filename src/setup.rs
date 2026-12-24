@@ -1004,13 +1004,15 @@ fn step_seconds(
     num: usize,
     total: usize,
 ) -> Result<StepResult> {
-    let choices = [SecondsStyle::Bar, SecondsStyle::Digits, SecondsStyle::Off];
+    let choices = [SecondsStyle::Bar, SecondsStyle::Digits, SecondsStyle::Flip, SecondsStyle::Off];
     let mut cursor = choices.iter().position(|&s| s == state.seconds).unwrap_or(0);
     let options = vec![
-        SelectOption::new("Progress bar", "Thin sweeping bar below the clock")
+        SelectOption::new("Progress bar", "Smooth sweeping bar below the clock")
             .current_if(state.seconds == SecondsStyle::Bar),
         SelectOption::new("Digits", "Smaller seconds readout under the clock")
             .current_if(state.seconds == SecondsStyle::Digits),
+        SelectOption::new("Flip card", "Miniature animated split-flap seconds card")
+            .current_if(state.seconds == SecondsStyle::Flip),
         SelectOption::new("Off", "Show hours and minutes only")
             .current_if(state.seconds == SecondsStyle::Off),
     ];
@@ -2335,11 +2337,7 @@ fn parse_custom_timeout(s: &str) -> std::result::Result<u64, String> {
 
 fn build_summary_lines(state: &WizardState, config_path: &Path) -> Vec<String> {
     let face = state.face.as_str();
-    let secs = match state.seconds {
-        SecondsStyle::Bar => "bar",
-        SecondsStyle::Digits => "digits",
-        SecondsStyle::Off => "off",
-    };
+    let secs = state.seconds.as_str();
     let night = match state.night_dim {
         Some(v) => format!("{:.0}% ({})", v * 100.0, clock::format_night_hours(state.night_hours)),
         None => "off".to_string(),

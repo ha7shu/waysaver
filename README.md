@@ -49,7 +49,7 @@ Wayland has no "run any program as a screensaver" hook like X11's XScreenSaver, 
 
 ## Features
 
-- **Four vector clock faces:** `seven-seg` (soft glow, slight slant, pulsing colon), `minimal` (clean large typography), `analog` (minimal watch dial with smooth hands), and `flip` (split-flap cards with center hinge), all with optional seconds bar/digits/hand, date line, and battery status.
+- **Four vector clock faces:** `seven-seg` (soft glow, slight slant, smoothly pulsing colon), `minimal` (clean large typography), `analog` (minimal watch dial with smooth sweep hand), and `flip` (animated split-flap cards with true upper/lower flap folding), all with optional seconds bar/digits/flip card, date line, and battery status.
 - **No runtime font dependencies:** `JetBrains Mono NL Light` (SIL OFL 1.1) is embedded straight into the binary, with localized weekday/month names (`LC_ALL` / `LC_TIME` / `LANG`).
 - **OLED-friendly:** pure black background, smooth fade-in, brightness & automatic night-time dimming, and slow drift once a minute to help prevent burn-in.
 - **Multi-monitor, multi-seat & HiDPI aware:** opens an overlay on every connected output, handles keyboard, pointer, and touch input across seats, and uses `wp-fractional-scale-v1` + `wp-viewporter` when available for crisp fractional scaling.
@@ -177,7 +177,7 @@ waysaver preview --at '2026-12-24 21:47:18' --out clock.png
 | `--brightness <N>` | `1.0` | Overall brightness multiplier (`0.05`–`1.0`) |
 | `--night-dim <N>` | off | Extra brightness multiplier during `--night-hours` |
 | `--night-hours <W>` | `22:00-07:00` | Local night window (`HH:MM-HH:MM`) |
-| `--seconds <S>` | `bar` | `bar`, `digits`, or `off` |
+| `--seconds <S>` | `bar` | `bar`, `digits`, `flip`, or `off` |
 | `--twelve-hour` | off | 12-hour clock with an AM/PM label |
 | `--no-date` | off | Hide the date line |
 | `--date-format <FMT>` | `%A · %-d %B %Y` | `strftime` pattern, shown in upper case |
@@ -200,6 +200,7 @@ languages (including `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `no`/
 | `preview` | `-o, --out <PATH>` | `preview.png` | Output PNG path |
 | `preview` | `--width <PX>` / `--height <PX>` | `1920` / `1080` | Frame dimensions |
 | `preview` | `--at <DATETIME>` | now | Fixed local time (`YYYY-MM-DD HH:MM:SS`) |
+| `preview` | `--flip-progress <N>` | off | Render a mid-flip animation frame (`0.0`–`1.0`) |
 
 Options after `--` in `waysaver daemon` are validated immediately at startup.
 

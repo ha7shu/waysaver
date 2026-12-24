@@ -60,6 +60,9 @@ enum Command {
         /// Render this local time instead of now, as 'YYYY-MM-DD HH:MM:SS'.
         #[arg(long, value_parser = clock::parse_local_datetime)]
         at: Option<DateTime<Local>>,
+        /// Render a mid-flip preview frame (`0.0` to `1.0`) for flip cards.
+        #[arg(long, value_parser = clock::parse_unit_float)]
+        flip_progress: Option<f32>,
         #[command(flatten)]
         style: StyleArgs,
     },
@@ -199,18 +202,20 @@ fn main() -> Result<()> {
             let timeout_secs = timeout.or(cfg.timeout).unwrap_or(300);
             idle::run(Duration::from_secs(timeout_secs), show_args)
         }
-        Command::Preview { out, width, height, at, style } => {
+        Command::Preview { out, width, height, at, flip_progress, style } => {
             let cfg = config::load_default()?;
             let mut pixmap = Pixmap::new(width, height).context("invalid preview size")?;
             let resolved = style.resolve(&cfg);
+            let when = at.unwrap_or_else(Local::now);
             let bat = resolved.show_battery.then(battery::read).flatten().map(|b| b.label());
-            clock::render_frame(
-                &mut pixmap,
-                at.unwrap_or_else(Local::now),
-                &resolved,
-                1.0,
-                bat.as_deref(),
-            );
+            let mut rs = clock::RenderState::steady(when, 1.0);
+            if let Some(p) = flip_progress {
+                let prev_m = (chrono::Timelike::minute(&when) + 59) % 60;
+                let prev_s = (chrono::Timelike::second(&when) + 59) % 60;
+                rs.minute_flip = Some(clock::FlipTransition { from: prev_m, progress: p });
+                rs.second_flip = Some(clock::FlipTransition { from: prev_s, progress: p });
+            }
+            clock::render_frame_animated(&mut pixmap, when, &resolved, &rs, bat.as_deref());
             pixmap.save_png(&out).with_context(|| format!("writing {}", out.display()))?;
             println!("wrote {}", out.display());
             Ok(())

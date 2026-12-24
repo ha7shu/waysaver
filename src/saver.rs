@@ -53,7 +53,7 @@ use wayland_protocols::wp::{
 
 use crate::{
     battery,
-    clock::{self, ClockStyle},
+    clock::{self, ClockFace, ClockStyle, FlipTransition, RenderState, SecondsStyle},
 };
 
 /// Ignore input for this long after start-up, so the pointer "entering" the new
@@ -61,8 +61,11 @@ use crate::{
 const INPUT_GRACE: Duration = Duration::from_millis(600);
 
 /// Duration of the smooth fade-in when `waysaver show` opens.
-const FADE_IN: Duration = Duration::from_millis(350);
-const FADE_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const FADE_IN: Duration = Duration::from_millis(550);
+const FLIP_DURATION: Duration = Duration::from_millis(420);
+const SEC_FLIP_DURATION: Duration = Duration::from_millis(340);
+const ANIM_FRAME_INTERVAL: Duration = Duration::from_millis(16); // ~60 fps during fade/flip
+const SMOOTH_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 fps for continuous sweep/pulse
 const BATTERY_REFRESH: Duration = Duration::from_secs(30);
 
 /// Ignore tiny pointer movement (logical pixels) so desk vibrations or optical
@@ -108,19 +111,23 @@ pub fn run(style: ClockStyle) -> Result<()> {
         seats: Vec::new(),
         started: Instant::now(),
         fade_start: None,
+        last_hms: None,
+        hour_flip: None,
+        minute_flip: None,
+        second_flip: None,
         battery_cache: None,
         exit: false,
         style,
     };
 
-    // Drive the short fade-in at ~60 fps, then settle into 1 Hz wall-clock updates.
+    // Drive active animations (fade-in, flip transitions) at ~60 fps, smooth
+    // continuous elements (sweep hand, seconds bar, breathing colon) at ~30 fps,
+    // and settle back to 1 Hz wall-clock sleep otherwise.
     event_loop
         .handle()
         .insert_source(Timer::immediate(), |_, _, saver| {
             saver.draw_all();
-            let next =
-                if saver.needs_fade_ticks() { FADE_FRAME_INTERVAL } else { until_next_second() };
-            TimeoutAction::ToDuration(next)
+            TimeoutAction::ToDuration(saver.next_frame_delay())
         })
         .map_err(|e| anyhow::anyhow!("failed to register timer: {e}"))?;
 
@@ -225,6 +232,10 @@ struct Saver {
 
     started: Instant,
     fade_start: Option<Instant>,
+    last_hms: Option<(u32, u32, u32)>,
+    hour_flip: Option<(u32, Instant)>,
+    minute_flip: Option<(u32, Instant)>,
+    second_flip: Option<(u32, Instant)>,
     battery_cache: Option<(Instant, Option<String>)>,
     exit: bool,
     style: ClockStyle,
@@ -251,8 +262,81 @@ impl Saver {
         1.0 - (1.0 - t).powi(3)
     }
 
-    fn needs_fade_ticks(&self) -> bool {
-        self.style.fade && self.fade_factor() < 1.0
+    fn update_flips(&mut self, now: chrono::DateTime<Local>) {
+        let display_hour = if self.style.twelve_hour {
+            match now.hour() % 12 {
+                0 => 12,
+                x => x,
+            }
+        } else {
+            now.hour()
+        };
+        let cur = (display_hour, now.minute(), now.second());
+        let ts = Instant::now();
+        if let Some((ph, pm, ps)) = self.last_hms {
+            if ph != cur.0 {
+                self.hour_flip = Some((ph, ts));
+            }
+            if pm != cur.1 {
+                self.minute_flip = Some((pm, ts));
+            }
+            if ps != cur.2 {
+                self.second_flip = Some((ps, ts));
+            }
+        }
+        self.last_hms = Some(cur);
+
+        // Expire finished transitions so frame pacing drops back down immediately.
+        if self.hour_flip.is_some_and(|(_, at)| at.elapsed() >= FLIP_DURATION) {
+            self.hour_flip = None;
+        }
+        if self.minute_flip.is_some_and(|(_, at)| at.elapsed() >= FLIP_DURATION) {
+            self.minute_flip = None;
+        }
+        if self.second_flip.is_some_and(|(_, at)| at.elapsed() >= SEC_FLIP_DURATION) {
+            self.second_flip = None;
+        }
+    }
+
+    fn active_flip(slot: Option<(u32, Instant)>, dur: Duration) -> Option<FlipTransition> {
+        let (from, at) = slot?;
+        let p = at.elapsed().as_secs_f32() / dur.as_secs_f32();
+        if p >= 1.0 { None } else { Some(FlipTransition { from, progress: p }) }
+    }
+
+    fn render_state(&self, now: chrono::DateTime<Local>) -> RenderState {
+        // Starts dead-centered at t = 0 and glides imperceptibly around center over minutes.
+        let mins = self.started.elapsed().as_secs_f32() / 60.0;
+        let drift =
+            if self.style.drift { ((mins * 0.37).sin(), (mins * 0.23).sin()) } else { (0.0, 0.0) };
+        RenderState {
+            fade: self.fade_factor(),
+            drift,
+            sec_frac: now.second() as f32 + now.nanosecond() as f32 / 1_000_000_000.0,
+            hour_flip: (self.style.face == ClockFace::Flip)
+                .then(|| Self::active_flip(self.hour_flip, FLIP_DURATION))
+                .flatten(),
+            minute_flip: (self.style.face == ClockFace::Flip)
+                .then(|| Self::active_flip(self.minute_flip, FLIP_DURATION))
+                .flatten(),
+            second_flip: (self.style.seconds == SecondsStyle::Flip)
+                .then(|| Self::active_flip(self.second_flip, SEC_FLIP_DURATION))
+                .flatten(),
+        }
+    }
+
+    fn next_frame_delay(&self) -> Duration {
+        let high_fps = (self.style.fade && self.fade_factor() < 1.0)
+            || (self.style.face == ClockFace::Flip
+                && (self.hour_flip.is_some() || self.minute_flip.is_some()))
+            || (self.style.seconds == SecondsStyle::Flip && self.second_flip.is_some());
+        if high_fps {
+            return ANIM_FRAME_INTERVAL;
+        }
+        let continuous = self.style.seconds == SecondsStyle::Bar
+            || (self.style.pulse_colon
+                && matches!(self.style.face, ClockFace::SevenSeg | ClockFace::Minimal));
+        if continuous { SMOOTH_FRAME_INTERVAL } else { until_next_second() }
     }
 
     fn refresh_battery_cache(&mut self) {
@@ -271,7 +355,8 @@ impl Saver {
 
     fn draw_all(&mut self) {
         let now = Local::now();
-        let fade = self.fade_factor();
+        self.update_flips(now);
+        let rs = self.render_state(now);
         self.refresh_battery_cache();
         let bat = if self.style.show_battery {
             self.battery_cache.as_ref().and_then(|(_, label)| label.as_deref())
@@ -279,13 +364,14 @@ impl Saver {
             None
         };
         for s in &mut self.surfaces {
-            draw_surface(s, &self.shm, now, &self.style, fade, bat);
+            draw_surface(s, &self.shm, now, &self.style, &rs, bat);
         }
     }
 
     fn draw_by_surface(&mut self, wl: &wl_surface::WlSurface) {
         let now = Local::now();
-        let fade = self.fade_factor();
+        self.update_flips(now);
+        let rs = self.render_state(now);
         self.refresh_battery_cache();
         let bat = if self.style.show_battery {
             self.battery_cache.as_ref().and_then(|(_, label)| label.as_deref())
@@ -293,7 +379,7 @@ impl Saver {
             None
         };
         if let Some(s) = self.surfaces.iter_mut().find(|s| s.layer.wl_surface() == wl) {
-            draw_surface(s, &self.shm, now, &self.style, fade, bat);
+            draw_surface(s, &self.shm, now, &self.style, &rs, bat);
         }
     }
 
@@ -307,7 +393,7 @@ fn draw_surface(
     shm: &Shm,
     now: chrono::DateTime<Local>,
     style: &ClockStyle,
-    fade: f32,
+    rs: &RenderState,
     battery: Option<&str>,
 ) {
     if !s.configured || s.width == 0 || s.height == 0 {
@@ -348,7 +434,7 @@ fn draw_surface(
             s.pixmap.insert(pm)
         }
     };
-    clock::render_frame(pixmap, now, style, fade, battery);
+    clock::render_frame_animated(pixmap, now, style, rs, battery);
 
     copy_rgba_to_argb8888(pixmap.data(), canvas);
 
