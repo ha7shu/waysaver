@@ -64,6 +64,10 @@ const INPUT_GRACE: Duration = Duration::from_millis(600);
 const FADE_IN: Duration = Duration::from_millis(550);
 const FLIP_DURATION: Duration = Duration::from_millis(420);
 const SEC_FLIP_DURATION: Duration = Duration::from_millis(340);
+/// Hold each integer-pixel drift position before smoothly fading out, shifting,
+/// and fading back in so OLED protection never causes subpixel shimmer or jolts.
+const DRIFT_INTERVAL: Duration = Duration::from_secs(180);
+const DRIFT_FADE_HALF: Duration = Duration::from_millis(650);
 const ANIM_FRAME_INTERVAL: Duration = Duration::from_millis(16); // ~60 fps during fade/flip
 const SMOOTH_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 fps for continuous sweep/pulse
 const BATTERY_REFRESH: Duration = Duration::from_secs(30);
@@ -137,6 +141,41 @@ pub fn run(style: ClockStyle) -> Result<()> {
         event_loop.dispatch(None, &mut saver)?;
     }
     Ok(())
+}
+
+/// Deterministic normalized offset in `[-1, 1]` per axis. Waypoint `0` is exact center.
+fn drift_waypoint(index: u64) -> (f32, f32) {
+    if index == 0 {
+        (0.0, 0.0)
+    } else {
+        let k = index as f32;
+        ((k * 1.17).sin(), (k * 0.73).sin())
+    }
+}
+
+/// Compute `(drift_offset, fade_multiplier, is_animating)` for fade-relocate OLED drift.
+/// Keeps the clock locked at a single position for [`DRIFT_INTERVAL`], then smoothly fades
+/// out over [`DRIFT_FADE_HALF`], swaps waypoints at zero opacity, and fades back in.
+fn drift_state(elapsed: Duration, enabled: bool) -> ((f32, f32), f32, bool) {
+    if !enabled {
+        return ((0.0, 0.0), 1.0, false);
+    }
+    let interval = DRIFT_INTERVAL.as_secs_f64();
+    let half = DRIFT_FADE_HALF.as_secs_f64();
+    let cycle = interval + half * 2.0;
+    let total = elapsed.as_secs_f64();
+    let idx = (total / cycle).floor() as u64;
+    let t = total - idx as f64 * cycle;
+
+    if t < interval {
+        (drift_waypoint(idx), 1.0, false)
+    } else if t < interval + half {
+        let u = ((t - interval) / half).clamp(0.0, 1.0) as f32;
+        (drift_waypoint(idx), (1.0 - u).powi(2), true)
+    } else {
+        let u = ((t - interval - half) / half).clamp(0.0, 1.0) as f32;
+        (drift_waypoint(idx + 1), 1.0 - (1.0 - u).powi(2), true)
+    }
 }
 
 fn until_next_second() -> Duration {
@@ -324,16 +363,14 @@ impl Saver {
     }
 
     fn render_state(&self, now: chrono::DateTime<Local>) -> RenderState {
-        // Starts dead-centered at t = 0 and glides imperceptibly around center over minutes.
-        let mins = self.started.elapsed().as_secs_f32() / 60.0;
-        let drift =
-            if self.style.drift { ((mins * 0.37).sin(), (mins * 0.23).sin()) } else { (0.0, 0.0) };
+        let elapsed = self.started.elapsed();
+        let (drift, drift_fade, _) = drift_state(elapsed, self.style.drift);
         let timer_remaining = self.current_timer_remaining();
         RenderState {
-            fade: self.fade_factor(),
+            fade: self.fade_factor() * drift_fade,
             drift,
             sec_frac: now.second() as f32 + now.nanosecond() as f32 / 1_000_000_000.0,
-            anim_secs: self.started.elapsed().as_secs_f32(),
+            anim_secs: elapsed.as_secs_f32(),
             hour_flip: (self.style.face == ClockFace::Flip)
                 .then(|| Self::active_flip(self.hour_flip, FLIP_DURATION))
                 .flatten(),
@@ -348,7 +385,9 @@ impl Saver {
     }
 
     fn next_frame_delay(&self) -> Duration {
-        let high_fps = (self.style.fade && self.fade_start.is_some() && self.fade_factor() < 1.0)
+        let (_, _, drift_animating) = drift_state(self.started.elapsed(), self.style.drift);
+        let high_fps = drift_animating
+            || (self.style.fade && self.fade_start.is_some() && self.fade_factor() < 1.0)
             || (self.style.face == ClockFace::Flip
                 && (self.hour_flip.is_some() || self.minute_flip.is_some()))
             || (self.style.seconds == SecondsStyle::Flip && self.second_flip.is_some());
@@ -999,5 +1038,35 @@ mod tests {
         assert_eq!(scaled_buffer_size(1920, 1080, 210), Some((3360, 1890)));
         // Half-pixel rounds up (`1366 * 150 / 120 = 1707.5` -> `1708`).
         assert_eq!(scaled_buffer_size(1366, 768, 150), Some((1708, 960)));
+    }
+
+    #[test]
+    fn drift_holds_position_then_fades_out_relocates_and_fades_in() {
+        assert_eq!(drift_state(Duration::ZERO, true), ((0.0, 0.0), 1.0, false));
+        assert_eq!(drift_state(Duration::from_secs(179), true), ((0.0, 0.0), 1.0, false));
+        assert_eq!(drift_state(Duration::from_secs(181), false), ((0.0, 0.0), 1.0, false));
+
+        // Mid fade-out: still at center, partially faded, animating at 60 fps.
+        let (d_out, f_out, a_out) = drift_state(Duration::from_millis(180_325), true);
+        assert_eq!(d_out, (0.0, 0.0));
+        assert!(f_out > 0.0 && f_out < 1.0);
+        assert!(a_out);
+
+        // Exact swap point: opacity is zero when moving to waypoint 1.
+        let wp1 = drift_waypoint(1);
+        assert_ne!(wp1, (0.0, 0.0));
+        let (d_swap, f_swap, a_swap) = drift_state(Duration::from_millis(180_650), true);
+        assert_eq!(d_swap, wp1);
+        assert!(f_swap < 0.001);
+        assert!(a_swap);
+
+        // Mid fade-in: already at waypoint 1, fading back up.
+        let (d_in, f_in, a_in) = drift_state(Duration::from_millis(180_975), true);
+        assert_eq!(d_in, wp1);
+        assert!(f_in > 0.0 && f_in < 1.0);
+        assert!(a_in);
+
+        // Settled at waypoint 1: steady again.
+        assert_eq!(drift_state(Duration::from_secs(182), true), (wp1, 1.0, false));
     }
 }

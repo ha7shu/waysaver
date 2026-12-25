@@ -40,6 +40,8 @@ pub struct Config {
     pub slant: Option<bool>,
     pub pulse_colon: Option<bool>,
     pub fade: Option<bool>,
+    pub inhibit_media: Option<bool>,
+    pub inhibit_audio: Option<bool>,
 }
 
 /// Resolve `$XDG_CONFIG_HOME/waysaver/config.toml`, falling back to
@@ -107,6 +109,8 @@ impl Config {
         let slant = self.slant.unwrap_or(true);
         let pulse_colon = self.pulse_colon.unwrap_or(true);
         let fade = self.fade.unwrap_or(true);
+        let inhibit_media = self.inhibit_media.unwrap_or(true);
+        let inhibit_audio = self.inhibit_audio.unwrap_or(true);
 
         format!(
             "\
@@ -158,7 +162,7 @@ date_format = \"{date_format}\"
 # Show laptop battery percentage below the date (ignored on desktops).
 battery = {battery}
 
-# Gently glide the clock around center over time to help prevent OLED burn-in.
+# Periodically fade out and relocate the clock around center to help prevent OLED burn-in.
 drift = {drift}
 # Maximum drift amplitude per axis as a fraction of screen dimensions (0.0 to 0.10).
 drift_amount = {drift_amount}
@@ -177,6 +181,12 @@ pulse_colon = {pulse_colon}
 
 # Smoothly fade in when `waysaver show` opens.
 fade = {fade}
+
+# Keep `waysaver daemon` from starting while MPRIS2 media players (VLC, browsers, etc.) are playing.
+inhibit_media = {inhibit_media}
+
+# Keep `waysaver daemon` from starting while an unmuted audio stream is active (calls, games, web video).
+inhibit_audio = {inhibit_audio}
 "
         )
     }
@@ -322,11 +332,13 @@ pub(crate) fn parse(input: &str) -> Result<Config> {
             "slant" => cfg.slant = Some(parse_bool(val).map_err(err)?),
             "pulse_colon" => cfg.pulse_colon = Some(parse_bool(val).map_err(err)?),
             "fade" => cfg.fade = Some(parse_bool(val).map_err(err)?),
+            "inhibit_media" => cfg.inhibit_media = Some(parse_bool(val).map_err(err)?),
+            "inhibit_audio" => cfg.inhibit_audio = Some(parse_bool(val).map_err(err)?),
             _ => bail!(
                 "line {line_no}: unknown key '{key}' (valid keys: timeout, theme, face, color, \
                  background, brightness, night_dim, night_color, night_hours, ambient, seconds, \
                  flip_seconds_inline, twelve_hour, date, date_format, battery, drift, \
-                 drift_amount, scale, glow, slant, pulse_colon, fade)"
+                 drift_amount, scale, glow, slant, pulse_colon, fade, inhibit_media, inhibit_audio)"
             ),
         }
     }
@@ -486,6 +498,8 @@ mod tests {
             slant = false
             pulse_colon = false
             fade = false
+            inhibit_media = false
+            inhibit_audio = false
         "##;
         let cfg = parse(input).unwrap();
         assert_eq!(cfg.timeout, Some(1200));
@@ -511,6 +525,8 @@ mod tests {
         assert_eq!(cfg.slant, Some(false));
         assert_eq!(cfg.pulse_colon, Some(false));
         assert_eq!(cfg.fade, Some(false));
+        assert_eq!(cfg.inhibit_media, Some(false));
+        assert_eq!(cfg.inhibit_audio, Some(false));
     }
 
     #[test]
@@ -526,6 +542,8 @@ mod tests {
         assert_eq!(cfg.flip_seconds_inline, Some(false));
         assert_eq!(cfg.drift_amount, Some(0.028));
         assert_eq!(cfg.scale, Some(1.0));
+        assert_eq!(cfg.inhibit_media, Some(true));
+        assert_eq!(cfg.inhibit_audio, Some(true));
     }
 
     #[test]
@@ -580,6 +598,8 @@ mod tests {
             slant: Some(true),
             pulse_colon: Some(false),
             fade: Some(true),
+            inhibit_media: Some(false),
+            inhibit_audio: Some(true),
         };
         let toml = cfg.to_toml();
         assert_eq!(parse(&toml).unwrap(), cfg);

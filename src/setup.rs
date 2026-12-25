@@ -69,6 +69,8 @@ struct WizardState {
     slant: bool,
     pulse_colon: bool,
     fade: bool,
+    inhibit_media: bool,
+    inhibit_audio: bool,
 }
 
 impl WizardState {
@@ -104,6 +106,8 @@ impl WizardState {
             slant: cfg.slant.unwrap_or(d.slant),
             pulse_colon: cfg.pulse_colon.unwrap_or(d.pulse_colon),
             fade: cfg.fade.unwrap_or(d.fade),
+            inhibit_media: cfg.inhibit_media.unwrap_or(true),
+            inhibit_audio: cfg.inhibit_audio.unwrap_or(true),
         }
     }
 
@@ -157,6 +161,8 @@ impl WizardState {
             slant: Some(self.slant),
             pulse_colon: Some(self.pulse_colon),
             fade: Some(self.fade),
+            inhibit_media: Some(self.inhibit_media),
+            inhibit_audio: Some(self.inhibit_audio),
         }
     }
 
@@ -1584,7 +1590,7 @@ fn step_effects(
                 }
                 EffectKey::Drift => (
                     "Slow OLED drift",
-                    "Gently glides the clock around center to prevent burn-in",
+                    "Periodically fades out and shifts position to prevent burn-in",
                     state.drift,
                 ),
                 EffectKey::Battery => ("Show laptop battery", battery_hint.as_str(), state.battery),
@@ -2708,6 +2714,8 @@ mod tests {
             slant: false,
             pulse_colon: true,
             fade: true,
+            inhibit_media: false,
+            inhibit_audio: true,
         };
         let parsed = config::parse(&state.to_config().to_toml()).unwrap();
         assert_eq!(WizardState::from_config(&parsed), state);

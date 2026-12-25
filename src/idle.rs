@@ -12,7 +12,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Child, Command},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result};
@@ -31,16 +31,29 @@ use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notifier_v1::ExtIdleNotifierV1,
 };
 
-use crate::config;
+use crate::{
+    config,
+    inhibit::{self, InhibitOptions},
+};
 
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Run the daemon forever.
 ///
-/// * `cli_timeout`     – explicit `--timeout` from CLI (locks timeout when set).
-/// * `initial_timeout` – resolved starting timeout in seconds.
-/// * `show_args`       – extra arguments forwarded to `waysaver show`.
-pub fn run(cli_timeout: Option<u64>, initial_timeout: u64, show_args: Vec<String>) -> Result<()> {
+/// * `cli_timeout`       – explicit `--timeout` from CLI (locks timeout when set).
+/// * `initial_timeout`   – resolved starting timeout in seconds.
+/// * `cli_inhibit_media` – explicit `--no-inhibit-media` override (`Some(false)` when set).
+/// * `cli_inhibit_audio` – explicit `--no-inhibit-audio` override (`Some(false)` when set).
+/// * `inhibit_opts`      – resolved starting inhibitor settings.
+/// * `show_args`         – extra arguments forwarded to `waysaver show`.
+pub fn run(
+    cli_timeout: Option<u64>,
+    initial_timeout: u64,
+    cli_inhibit_media: Option<bool>,
+    cli_inhibit_audio: Option<bool>,
+    inhibit_opts: InhibitOptions,
+    show_args: Vec<String>,
+) -> Result<()> {
     let conn = Connection::connect_to_env()
         .context("could not connect to a Wayland compositor (is WAYLAND_DISPLAY set?)")?;
     let (globals, queue) = registry_queue_init::<Daemon>(&conn)?;
@@ -71,20 +84,24 @@ pub fn run(cli_timeout: Option<u64>, initial_timeout: u64, show_args: Vec<String
         qh,
         notification: Some(notification),
         cli_timeout,
+        cli_inhibit_media,
+        cli_inhibit_audio,
+        inhibit_opts,
         timeout_secs: initial_timeout,
+        pending_idle: false,
+        inhibit_cleared_at: None,
         config_path,
         config_mtime,
     };
 
-    if cli_timeout.is_none() {
-        event_loop
-            .handle()
-            .insert_source(Timer::from_duration(CONFIG_POLL_INTERVAL), |_, _, daemon| {
-                daemon.reload_config_if_changed();
-                TimeoutAction::ToDuration(CONFIG_POLL_INTERVAL)
-            })
-            .map_err(|e| anyhow::anyhow!("failed to register config reload timer: {e}"))?;
-    }
+    event_loop
+        .handle()
+        .insert_source(Timer::from_duration(CONFIG_POLL_INTERVAL), |_, _, daemon| {
+            daemon.reload_config_if_changed();
+            daemon.poll_pending_idle();
+            TimeoutAction::ToDuration(CONFIG_POLL_INTERVAL)
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register daemon timer: {e}"))?;
 
     eprintln!(
         "waysaver: idle daemon running, saver starts after {}s of inactivity",
@@ -108,16 +125,20 @@ struct Daemon {
     qh: QueueHandle<Self>,
     notification: Option<ExtIdleNotificationV1>,
     cli_timeout: Option<u64>,
+    cli_inhibit_media: Option<bool>,
+    cli_inhibit_audio: Option<bool>,
+    inhibit_opts: InhibitOptions,
     timeout_secs: u64,
+    /// True after `Idled` fired while an external inhibitor blocked launching `show`.
+    pending_idle: bool,
+    /// Timestamp when the inhibitor cleared while still idle; waits `timeout_secs`.
+    inhibit_cleared_at: Option<Instant>,
     config_path: Option<PathBuf>,
     config_mtime: Option<SystemTime>,
 }
 
 impl Daemon {
     fn reload_config_if_changed(&mut self) {
-        if self.cli_timeout.is_some() {
-            return;
-        }
         let Some(path) = self.config_path.as_deref() else { return };
         let mtime = file_mtime(path);
         if mtime == self.config_mtime {
@@ -132,6 +153,22 @@ impl Daemon {
                 return;
             }
         };
+
+        let new_inhibit = InhibitOptions {
+            media: self.cli_inhibit_media.or(cfg.inhibit_media).unwrap_or(true),
+            audio: self.cli_inhibit_audio.or(cfg.inhibit_audio).unwrap_or(true),
+        };
+        if new_inhibit != self.inhibit_opts {
+            self.inhibit_opts = new_inhibit;
+            eprintln!(
+                "waysaver: reloaded inhibitors (media = {}, audio = {})",
+                new_inhibit.media, new_inhibit.audio
+            );
+        }
+
+        if self.cli_timeout.is_some() {
+            return;
+        }
         let new_timeout = cfg.timeout.unwrap_or(300);
         if new_timeout == self.timeout_secs {
             return;
@@ -148,20 +185,71 @@ impl Daemon {
         eprintln!("waysaver: reloaded config (timeout = {}s)", new_timeout);
     }
 
-    fn start_saver(&mut self) {
+    fn saver_running(&mut self) -> bool {
         if let Some(child) = &mut self.child {
             if matches!(child.try_wait(), Ok(None)) {
-                return;
+                return true;
             }
             self.child = None;
         }
+        false
+    }
+
+    fn spawn_now(&mut self) {
+        self.pending_idle = false;
+        self.inhibit_cleared_at = None;
         match spawn_saver(&self.exe, &self.show_args) {
             Ok(child) => self.child = Some(child),
             Err(e) => eprintln!("waysaver: failed to start saver: {e}"),
         }
     }
 
+    fn start_saver(&mut self) {
+        if self.saver_running() {
+            return;
+        }
+        if let Some(reason) = inhibit::active_reason(self.inhibit_opts) {
+            if !self.pending_idle {
+                eprintln!("waysaver: deferring start (inhibited by {reason})");
+            }
+            self.pending_idle = true;
+            self.inhibit_cleared_at = None;
+            return;
+        }
+        self.spawn_now();
+    }
+
+    fn poll_pending_idle(&mut self) {
+        if !self.pending_idle {
+            return;
+        }
+        if self.saver_running() {
+            self.pending_idle = false;
+            self.inhibit_cleared_at = None;
+            return;
+        }
+        if inhibit::active_reason(self.inhibit_opts).is_some() {
+            self.inhibit_cleared_at = None;
+            return;
+        }
+        match self.inhibit_cleared_at {
+            None => {
+                self.inhibit_cleared_at = Some(Instant::now());
+                eprintln!(
+                    "waysaver: inhibitor cleared; waiting {}s before starting",
+                    self.timeout_secs
+                );
+            }
+            Some(at) if at.elapsed() >= Duration::from_secs(self.timeout_secs) => {
+                self.spawn_now();
+            }
+            Some(_) => {}
+        }
+    }
+
     fn stop_saver(&mut self) {
+        self.pending_idle = false;
+        self.inhibit_cleared_at = None;
         if let Some(mut child) = self.child.take() {
             if matches!(child.try_wait(), Ok(None)) {
                 let _ = child.kill();

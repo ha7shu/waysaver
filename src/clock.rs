@@ -846,8 +846,8 @@ impl FrameData<'_> {
         let mut top = (self.h - block_h) / 2.0;
         if self.style.drift {
             let amp = self.style.drift_amount.clamp(0.0, 0.10);
-            cx += self.state.drift.0.clamp(-1.0, 1.0) * self.w * amp;
-            top += self.state.drift.1.clamp(-1.0, 1.0) * self.h * amp;
+            cx += (self.state.drift.0.clamp(-1.0, 1.0) * self.w * amp).round();
+            top += (self.state.drift.1.clamp(-1.0, 1.0) * self.h * amp).round();
         }
         (cx, top)
     }
@@ -1647,6 +1647,29 @@ fn shade_rows(pm: &mut Pixmap, rows: usize, bg: [u8; 3], brightness_at: impl Fn(
     }
 }
 
+/// Blit a pixmap half with bilinear filtering and anti-aliased outer edges so
+/// subpixel drift doesn't snap card borders by whole pixels (`Pixmap::draw_pixmap`
+/// sets `anti_alias: false` internally).
+fn draw_pixmap_aa(pm: &mut Pixmap, half: &Pixmap, transform: Transform) {
+    let Some(rect) =
+        tiny_skia::Rect::from_xywh(0.0, 0.0, half.width() as f32, half.height() as f32)
+    else {
+        return;
+    };
+    let paint = Paint {
+        shader: tiny_skia::Pattern::new(
+            half.as_ref(),
+            tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Bilinear,
+            1.0,
+            Transform::identity(),
+        ),
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pm.fill_rect(rect, &paint, transform, None);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_flip_halves(
     pm: &mut Pixmap,
@@ -1666,14 +1689,9 @@ fn draw_flip_halves(
     let top_end = mid_y.saturating_sub(gap / 2);
     let bot_start = (mid_y + gap.div_ceil(2)).min(ch);
 
-    let blit = tiny_skia::PixmapPaint {
-        quality: tiny_skia::FilterQuality::Bilinear,
-        ..tiny_skia::PixmapPaint::default()
-    };
-
     // 1. Static upper half shows the new value (revealed as old top flap folds away).
     if let Some(top_half) = copy_rows_into(scratch, to_pm, 0, top_end) {
-        pm.draw_pixmap(0, 0, top_half.as_ref(), &blit, Transform::from_translate(x, y), None);
+        draw_pixmap_aa(pm, top_half, Transform::from_translate(x, y));
     }
 
     // 2. Static lower half shows the old value during the flip, or the new value at rest.
@@ -1701,14 +1719,7 @@ fn draw_flip_halves(
                 });
             }
         }
-        pm.draw_pixmap(
-            0,
-            0,
-            bot_half.as_ref(),
-            &blit,
-            Transform::from_translate(x, y + bot_start as f32),
-            None,
-        );
+        draw_pixmap_aa(pm, bot_half, Transform::from_translate(x, y + bot_start as f32));
     }
 
     // 3. Moving physical flap (0..0.5: old top folds down; 0.5..1.0: new bottom swings flat).
@@ -1723,7 +1734,7 @@ fn draw_flip_halves(
                 shade_rows(flap, rows, bg, |_| 0.42 + 0.58 * scale_y);
                 let top_y = hinge_y - (gap / 2) as f32 - (top_end as f32 * scale_y);
                 let ts = Transform::from_scale(1.0, scale_y).post_translate(x, top_y);
-                pm.draw_pixmap(0, 0, flap.as_ref(), &blit, ts, None);
+                draw_pixmap_aa(pm, flap, ts);
             }
         } else {
             let t = (p - 0.5) * 2.0;
@@ -1734,7 +1745,7 @@ fn draw_flip_halves(
                 shade_rows(flap, rows, bg, |_| 0.48 + 0.52 * eased);
                 let bot_y = y + bot_start as f32;
                 let ts = Transform::from_scale(1.0, scale_y).post_translate(x, bot_y);
-                pm.draw_pixmap(0, 0, flap.as_ref(), &blit, ts, None);
+                draw_pixmap_aa(pm, flap, ts);
             }
         }
     }
@@ -2236,5 +2247,18 @@ mod tests {
         let _ = cache.seg_paths(120.0);
         assert_eq!(cache.seg_paths[0].as_ref().unwrap().0, 120.0_f32.to_bits());
         assert_eq!(cache.seg_paths[1].as_ref().unwrap().0, 31.2_f32.to_bits());
+    }
+
+    #[test]
+    fn flip_blit_smooths_fractional_offsets() {
+        let mut src = Pixmap::new(10, 10).unwrap();
+        src.fill(Color::from_rgba8(255, 255, 255, 255));
+        let mut dst = Pixmap::new(20, 20).unwrap();
+        dst.fill(Color::from_rgba8(0, 0, 0, 255));
+        draw_pixmap_aa(&mut dst, &src, Transform::from_translate(5.5, 5.0));
+        // Leading edge at x = 5 should be partially covered rather than snapping to 0 or 255.
+        let idx = (10 * 20 + 5) * 4;
+        let r = dst.data()[idx];
+        assert!(r > 40 && r < 220, "expected anti-aliased edge pixel, got {r}");
     }
 }

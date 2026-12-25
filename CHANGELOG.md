@@ -6,6 +6,28 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-25
+
+### Added
+- External idle-inhibitor detection in `waysaver daemon` (`src/inhibit.rs`): checks
+  `org.freedesktop.PowerManagement.Inhibit`, `org.freedesktop.login1` `idle`/`block`
+  inhibitors, MPRIS2 `PlaybackStatus = "Playing"` players (browsers, video players,
+  etc.), and active unmuted non-event audio playback/capture streams via `pactl`
+  (calls, recording, games, web video without MPRIS), using `--timeout=2` on `busctl`
+  calls so hung services cannot stall the daemon. Configurable via `inhibit_media` /
+  `inhibit_audio` and `--no-inhibit-media` / `--no-inhibit-audio` (reloaded live).
+
+### Changed
+- Switched OLED drift from continuous subpixel crawling to **fade-relocate drift** across
+  all four clock faces (`saver.rs`, `clock.rs`): holds each whole-pixel offset steady
+  for 3 minutes, then fades out (650 ms), shifts invisibly at zero opacity, and fades
+  back in (650 ms), eliminating `tiny-skia` 4×4 anti-aliasing shimmer and stepping.
+
+### Fixed
+- Replaced `tiny_skia::Pixmap::draw_pixmap` (`anti_alias: false` internally) with an
+  anti-aliased bilinear `fill_rect` blit (`draw_pixmap_aa`) in `clock.rs` so split-flap
+  card borders never snap by whole pixels during fractional transforms.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added
@@ -157,7 +179,8 @@ All notable changes are documented here. The format follows
 - `systemd` user unit (`packaging/waysaver.service`), GitHub Actions CI workflow, and
   compatibility report issue template.
 
-[Unreleased]: https://github.com/ha7shu/waysaver/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/ha7shu/waysaver/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/ha7shu/waysaver/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/ha7shu/waysaver/compare/v0.4.0...v1.0.0
 [0.4.0]: https://github.com/ha7shu/waysaver/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ha7shu/waysaver/compare/v0.2.0...v0.3.0

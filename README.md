@@ -39,7 +39,7 @@ Wayland has no XScreenSaver-style hook for arbitrary screensavers, so `waysaver`
 | Command | Protocol | Purpose |
 |---|---|---|
 | `waysaver show` | `wlr-layer-shell` | Fullscreen overlay clock on every monitor; exits on any input. |
-| `waysaver daemon` | `ext-idle-notify-v1` | Launches `show` on idle and closes it on resume (respects video/presentation inhibitors). |
+| `waysaver daemon` | `ext-idle-notify-v1` | Launches `show` on idle and closes it on resume; respects Wayland, D-Bus/logind, MPRIS2 media, and active audio inhibitors. |
 | `waysaver setup` | — | Interactive wizard (alias: `configure`) with live terminal preview, `.bak` backups, and optional `systemd` setup. |
 | `waysaver preview` | — | Renders a single PNG frame with no compositor required. |
 
@@ -50,7 +50,7 @@ Wayland has no XScreenSaver-style hook for arbitrary screensavers, so `waysaver`
 - **Four vector clock faces & 6 theme presets:** `seven-seg` (soft glow, slant, breathing colon), `minimal` (clean large typography), `analog` (minimal dial with continuous sweep hand), and `flip` (animated split-flap cards with true upper/lower flap folding), plus presets (`retro-amber`, `braun`, `airport`, `minimal-ice`, `phosphor`, `nightstand`).
 - **Flexible seconds & countdown timer:** sweeping progress `bar`, numeric `digits`, animated split-flap `flip` card (below or inline beside minutes in `flip` mode), `off`, and session `--timer` countdowns (e.g. `25m`, `1h30m`, `05:30`).
 - **Interactive terminal setup:** `waysaver setup` shows live inline PNG previews (Kitty protocol on Konsole, Kitty, Ghostty, WezTerm) or crisp 2×4 Unicode Braille elsewhere.
-- **OLED-friendly & battery-aware:** pure black default, 550 ms fade-in, brightness, night-time dimming & red tint, subtle `stars` ambient mode, configurable drift & label scale, live `config.toml` reload in `daemon`, and smart 60/30/1 Hz pacing (continuous animations drop to 1 Hz when discharging on battery).
+- **OLED-friendly & battery-aware:** pure black default, 550 ms fade-in, brightness, night-time dimming & red tint, subtle `stars` ambient mode, configurable fade-relocate drift & label scale, live `config.toml` reload in `daemon`, and smart 60/30/1 Hz pacing (continuous animations drop to 1 Hz when discharging on battery).
 - **Zero runtime font deps:** embeds `JetBrains Mono NL Light` (SIL OFL 1.1) with localized dates for 14 languages via `LC_ALL` / `LC_TIME` / `LANG`.
 - **Multi-monitor & HiDPI ready:** per-output overlay surfaces, multi-seat input dismissal, optional `wp-fractional-scale-v1` + `wp-viewporter` support, and a ~2.6 MB stripped release binary.
 
@@ -128,6 +128,8 @@ glow = true
 slant = true
 pulse_colon = true
 fade = true
+inhibit_media = true          # defer while MPRIS2 players (VLC, browsers) are playing
+inhibit_audio = true          # defer while unmuted non-event audio streams are active
 ```
 
 `waysaver daemon` polls `config.toml` for changes every 2 seconds and reloads `timeout` live without a restart (style updates apply automatically the next time `waysaver show` opens).
@@ -182,6 +184,8 @@ Supported `LC_TIME` locales: `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da
 | Command | Option | Default | Description |
 |---|---|---|---|
 | `daemon` | `-t, --timeout <SEC>` | `300` | Idle seconds before launching `show` |
+| `daemon` | `--no-inhibit-media` | off | Allow starting even while MPRIS2 players report `Playing` |
+| `daemon` | `--no-inhibit-audio` | off | Allow starting even while non-event audio streams are active |
 | `preview` | `-o, --out <PATH>` | `preview.png` | Output PNG path |
 | `preview` | `--width <PX>` / `--height <PX>` | `1920` / `1080` | Frame dimensions |
 | `preview` | `--at <DATETIME>` | now | Fixed local time (`YYYY-MM-DD HH:MM:SS`) |

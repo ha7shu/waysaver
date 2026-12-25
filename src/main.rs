@@ -10,6 +10,7 @@ mod battery;
 mod clock;
 mod config;
 mod idle;
+mod inhibit;
 mod locale;
 mod saver;
 mod setup;
@@ -42,6 +43,14 @@ enum Command {
         /// Seconds of inactivity before the screensaver starts (default: 300 or config.toml).
         #[arg(short, long)]
         timeout: Option<u64>,
+
+        /// Do not inhibit while MPRIS2 media players (e.g. VLC, browsers) report Playing.
+        #[arg(long)]
+        no_inhibit_media: bool,
+
+        /// Do not inhibit while unmuted non-event audio streams are active.
+        #[arg(long)]
+        no_inhibit_audio: bool,
 
         /// Options forwarded to `show`, e.g. `waysaver daemon -- --color ice`.
         #[arg(last = true)]
@@ -234,11 +243,17 @@ fn main() -> Result<()> {
             let cfg = config::load_default()?;
             saver::run(style.resolve(&cfg))
         }
-        Command::Daemon { timeout, show_args } => {
+        Command::Daemon { timeout, no_inhibit_media, no_inhibit_audio, show_args } => {
             let cfg = config::load_default()?;
             validate_show_args(&show_args)?;
             let timeout_secs = timeout.or(cfg.timeout).unwrap_or(300);
-            idle::run(timeout, timeout_secs, show_args)
+            let cli_media = no_inhibit_media.then_some(false);
+            let cli_audio = no_inhibit_audio.then_some(false);
+            let inhibit_opts = inhibit::InhibitOptions {
+                media: cli_media.or(cfg.inhibit_media).unwrap_or(true),
+                audio: cli_audio.or(cfg.inhibit_audio).unwrap_or(true),
+            };
+            idle::run(timeout, timeout_secs, cli_media, cli_audio, inhibit_opts, show_args)
         }
         Command::Preview { out, width, height, at, flip_progress, style } => {
             let cfg = config::load_default()?;
