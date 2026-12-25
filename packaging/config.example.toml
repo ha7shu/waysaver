@@ -4,7 +4,12 @@
 # All lines are optional — remove or comment out any key to use its built-in default.
 
 # Seconds of inactivity before `waysaver daemon` starts the screensaver.
+# Reloads live automatically (no service restart required).
 timeout = 300
+
+# Optional theme preset: "retro-amber", "braun", "airport", "minimal-ice",
+# "phosphor", or "nightstand". Uncomment to apply as a base before other keys.
+# theme = "retro-amber"
 
 # Clock face: "seven-seg", "minimal", "analog", or "flip".
 face = "seven-seg"
@@ -19,12 +24,20 @@ background = "#000000"
 # Overall brightness multiplier (0.05 to 1.0).
 brightness = 1.0
 
-# Optional extra dimming during night_hours (0.05 to 1.0). Uncomment to enable.
+# Optional extra dimming (0.05 to 1.0) and accent colour override during night_hours.
+# Uncomment either or both to enable.
 # night_dim = 0.35
+# night_color = "#ff3b30"
 night_hours = "22:00-07:00"
+
+# Subtle OLED-safe background ambient effect: "none" or "stars".
+ambient = "none"
 
 # How to display seconds: "bar", "digits", "flip", or "off".
 seconds = "bar"
+
+# In `flip` mode with seconds = "flip", place the seconds card beside minutes.
+flip_seconds_inline = false
 
 # Use a 12-hour clock with an AM/PM label.
 twelve_hour = false
@@ -39,8 +52,12 @@ date_format = "%A · %-d %B %Y"
 battery = false
 
 # Gently glide the clock around center over time to help prevent OLED burn-in.
-# Set to false to keep the clock strictly centered.
 drift = true
+# Maximum drift amplitude per axis as a fraction of screen dimensions (0.0 to 0.10).
+drift_amount = 0.028
+
+# Text scale multiplier for date, battery, and AM/PM labels (0.6 to 1.6).
+scale = 1.0
 
 # Soft glow around lit digits and colon ("seven-seg" face).
 glow = true

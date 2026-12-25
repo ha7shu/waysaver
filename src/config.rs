@@ -11,25 +11,31 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-use crate::clock::{self, ClockFace, NightHours, SecondsStyle};
+use crate::clock::{self, AmbientMode, ClockFace, NightHours, SecondsStyle, Theme};
 
 /// User configuration loaded from `config.toml`. Every field is optional so
 /// built-in defaults apply when omitted and CLI flags always override values.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
     pub timeout: Option<u64>,
+    pub theme: Option<Theme>,
     pub face: Option<ClockFace>,
     pub color: Option<[u8; 3]>,
     pub background: Option<[u8; 3]>,
     pub brightness: Option<f32>,
     pub night_dim: Option<f32>,
+    pub night_color: Option<[u8; 3]>,
     pub night_hours: Option<NightHours>,
+    pub ambient: Option<AmbientMode>,
     pub seconds: Option<SecondsStyle>,
+    pub flip_seconds_inline: Option<bool>,
     pub twelve_hour: Option<bool>,
     pub date: Option<bool>,
     pub date_format: Option<String>,
     pub battery: Option<bool>,
     pub drift: Option<bool>,
+    pub drift_amount: Option<f32>,
+    pub scale: Option<f32>,
     pub glow: Option<bool>,
     pub slant: Option<bool>,
     pub pulse_colon: Option<bool>,
@@ -69,22 +75,34 @@ impl Config {
     /// Render this configuration as a commented flat TOML file compatible with [`parse`].
     pub fn to_toml(&self) -> String {
         let timeout = self.timeout.unwrap_or(300);
+        let theme_line = match self.theme {
+            Some(t) => format!("theme = \"{}\"", t.as_str()),
+            None => "# theme = \"retro-amber\"".to_string(),
+        };
         let face = self.face.unwrap_or(ClockFace::SevenSeg).as_str();
         let color = clock::format_color(self.color.unwrap_or([0xff, 0xb0, 0x00]));
         let background = clock::format_hex(self.background.unwrap_or([0, 0, 0]));
-        let brightness = format_brightness(self.brightness.unwrap_or(1.0));
+        let brightness = format_float(self.brightness.unwrap_or(1.0));
         let night_dim_line = match self.night_dim {
-            Some(v) => format!("night_dim = {}", format_brightness(v)),
+            Some(v) => format!("night_dim = {}", format_float(v)),
             None => "# night_dim = 0.35".to_string(),
         };
+        let night_color_line = match self.night_color {
+            Some(c) => format!("night_color = \"{}\"", clock::format_color(c)),
+            None => "# night_color = \"#ff3b30\"".to_string(),
+        };
         let night_hours = clock::format_night_hours(self.night_hours.unwrap_or_default());
+        let ambient = self.ambient.unwrap_or(AmbientMode::None).as_str();
         let seconds = self.seconds.unwrap_or(SecondsStyle::Bar).as_str();
+        let flip_seconds_inline = self.flip_seconds_inline.unwrap_or(false);
         let twelve_hour = self.twelve_hour.unwrap_or(false);
         let date = self.date.unwrap_or(true);
         let date_format =
             escape_toml_string(self.date_format.as_deref().unwrap_or(clock::DEFAULT_DATE_FORMAT));
         let battery = self.battery.unwrap_or(false);
         let drift = self.drift.unwrap_or(true);
+        let drift_amount = format_drift_amount(self.drift_amount.unwrap_or(0.028));
+        let scale = format_float(self.scale.unwrap_or(1.0));
         let glow = self.glow.unwrap_or(true);
         let slant = self.slant.unwrap_or(true);
         let pulse_colon = self.pulse_colon.unwrap_or(true);
@@ -97,6 +115,9 @@ impl Config {
 
 # Seconds of inactivity before `waysaver daemon` starts the screensaver.
 timeout = {timeout}
+
+# Optional theme preset: retro-amber, braun, airport, minimal-ice, phosphor, nightstand.
+{theme_line}
 
 # Clock face: \"seven-seg\", \"minimal\", \"analog\", or \"flip\".
 face = \"{face}\"
@@ -111,12 +132,19 @@ background = \"{background}\"
 # Overall brightness multiplier (0.05 to 1.0).
 brightness = {brightness}
 
-# Optional extra dimming during night_hours (0.05 to 1.0).
+# Optional extra dimming and colour override during night_hours.
 {night_dim_line}
+{night_color_line}
 night_hours = \"{night_hours}\"
+
+# Subtle OLED-safe background ambient effect: \"none\" or \"stars\".
+ambient = \"{ambient}\"
 
 # How to display seconds: \"bar\", \"digits\", \"flip\", or \"off\".
 seconds = \"{seconds}\"
+
+# In `flip` mode with seconds = \"flip\", show seconds beside minutes instead of below.
+flip_seconds_inline = {flip_seconds_inline}
 
 # Use a 12-hour clock with an AM/PM label.
 twelve_hour = {twelve_hour}
@@ -132,6 +160,11 @@ battery = {battery}
 
 # Gently glide the clock around center over time to help prevent OLED burn-in.
 drift = {drift}
+# Maximum drift amplitude per axis as a fraction of screen dimensions (0.0 to 0.10).
+drift_amount = {drift_amount}
+
+# Text scale multiplier for date, battery, and AM/PM labels (0.6 to 1.6).
+scale = {scale}
 
 # Soft glow around lit digits and colon (\"seven-seg\" face).
 glow = {glow}
@@ -188,9 +221,16 @@ pub fn write_to(path: &Path, cfg: &Config) -> Result<Option<PathBuf>> {
     Ok(backup)
 }
 
-fn format_brightness(v: f32) -> String {
-    let rounded = (v.clamp(0.05, 1.0) * 100.0).round() / 100.0;
+fn format_float(v: f32) -> String {
+    let rounded = (v * 100.0).round() / 100.0;
     let s = format!("{rounded:.2}");
+    let trimmed = s.trim_end_matches('0');
+    if trimmed.ends_with('.') { format!("{trimmed}0") } else { trimmed.to_string() }
+}
+
+fn format_drift_amount(v: f32) -> String {
+    let rounded = (v.clamp(0.0, 0.10) * 1000.0).round() / 1000.0;
+    let s = format!("{rounded:.3}");
     let trimmed = s.trim_end_matches('0');
     if trimmed.ends_with('.') { format!("{trimmed}0") } else { trimmed.to_string() }
 }
@@ -233,6 +273,10 @@ pub(crate) fn parse(input: &str) -> Result<Config> {
         let err = |msg: String| anyhow::anyhow!("line {line_no} ({key}): {msg}");
         match key {
             "timeout" => cfg.timeout = Some(parse_u64(val).map_err(err)?),
+            "theme" => {
+                let s = parse_string(val).map_err(err)?;
+                cfg.theme = Some(parse_theme(&s).map_err(err)?);
+            }
             "face" => {
                 let s = parse_string(val).map_err(err)?;
                 cfg.face = Some(parse_face(&s).map_err(err)?);
@@ -247,14 +291,23 @@ pub(crate) fn parse(input: &str) -> Result<Config> {
             }
             "brightness" => cfg.brightness = Some(clock::parse_brightness(val).map_err(err)?),
             "night_dim" => cfg.night_dim = Some(clock::parse_brightness(val).map_err(err)?),
+            "night_color" => {
+                let s = parse_string(val).map_err(err)?;
+                cfg.night_color = Some(clock::parse_color(&s).map_err(err)?);
+            }
             "night_hours" => {
                 let s = parse_string(val).map_err(err)?;
                 cfg.night_hours = Some(clock::parse_night_hours(&s).map_err(err)?);
+            }
+            "ambient" => {
+                let s = parse_string(val).map_err(err)?;
+                cfg.ambient = Some(parse_ambient(&s).map_err(err)?);
             }
             "seconds" => {
                 let s = parse_string(val).map_err(err)?;
                 cfg.seconds = Some(parse_seconds(&s).map_err(err)?);
             }
+            "flip_seconds_inline" => cfg.flip_seconds_inline = Some(parse_bool(val).map_err(err)?),
             "twelve_hour" => cfg.twelve_hour = Some(parse_bool(val).map_err(err)?),
             "date" => cfg.date = Some(parse_bool(val).map_err(err)?),
             "date_format" => {
@@ -263,14 +316,17 @@ pub(crate) fn parse(input: &str) -> Result<Config> {
             }
             "battery" => cfg.battery = Some(parse_bool(val).map_err(err)?),
             "drift" => cfg.drift = Some(parse_bool(val).map_err(err)?),
+            "drift_amount" => cfg.drift_amount = Some(clock::parse_drift_amount(val).map_err(err)?),
+            "scale" => cfg.scale = Some(clock::parse_scale(val).map_err(err)?),
             "glow" => cfg.glow = Some(parse_bool(val).map_err(err)?),
             "slant" => cfg.slant = Some(parse_bool(val).map_err(err)?),
             "pulse_colon" => cfg.pulse_colon = Some(parse_bool(val).map_err(err)?),
             "fade" => cfg.fade = Some(parse_bool(val).map_err(err)?),
             _ => bail!(
-                "line {line_no}: unknown key '{key}' (valid keys: timeout, face, color, \
-                 background, brightness, night_dim, night_hours, seconds, twelve_hour, date, \
-                 date_format, battery, drift, glow, slant, pulse_colon, fade)"
+                "line {line_no}: unknown key '{key}' (valid keys: timeout, theme, face, color, \
+                 background, brightness, night_dim, night_color, night_hours, ambient, seconds, \
+                 flip_seconds_inline, twelve_hour, date, date_format, battery, drift, \
+                 drift_amount, scale, glow, slant, pulse_colon, fade)"
             ),
         }
     }
@@ -311,6 +367,28 @@ fn parse_u64(val: &str) -> Result<u64, String> {
         return Err(format!("expected a non-negative integer, got '{val}'"));
     }
     cleaned.parse::<u64>().map_err(|e| e.to_string())
+}
+
+fn parse_theme(val: &str) -> Result<Theme, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "retro-amber" | "retro_amber" => Ok(Theme::RetroAmber),
+        "braun" => Ok(Theme::Braun),
+        "airport" => Ok(Theme::Airport),
+        "minimal-ice" | "minimal_ice" => Ok(Theme::MinimalIce),
+        "phosphor" => Ok(Theme::Phosphor),
+        "nightstand" => Ok(Theme::Nightstand),
+        _ => Err(format!(
+            "expected 'retro-amber', 'braun', 'airport', 'minimal-ice', 'phosphor', or 'nightstand', got '{val}'"
+        )),
+    }
+}
+
+fn parse_ambient(val: &str) -> Result<AmbientMode, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Ok(AmbientMode::None),
+        "stars" => Ok(AmbientMode::Stars),
+        _ => Err(format!("expected 'none' or 'stars', got '{val}'")),
+    }
 }
 
 fn parse_face(val: &str) -> Result<ClockFace, String> {
@@ -386,18 +464,24 @@ mod tests {
         let input = r##"
             # waysaver configuration
             timeout = 1_200
+            theme = "airport"
             face = "minimal"
             color = "ice" # inline comment
             background = "#050505"
             brightness = 0.8
             night_dim = 0.35
+            night_color = "#ff3b30"
             night_hours = "22:00-07:00"
+            ambient = "stars"
             seconds = 'digits'
+            flip_seconds_inline = true
             twelve_hour = true
             date = true
             date_format = "%A · %-d %B %Y"
             battery = true
             drift = false
+            drift_amount = 0.045
+            scale = 1.25
             glow = true
             slant = false
             pulse_colon = false
@@ -405,18 +489,24 @@ mod tests {
         "##;
         let cfg = parse(input).unwrap();
         assert_eq!(cfg.timeout, Some(1200));
+        assert_eq!(cfg.theme, Some(Theme::Airport));
         assert_eq!(cfg.face, Some(ClockFace::Minimal));
         assert_eq!(cfg.color, Some([0x7d, 0xd3, 0xfc]));
         assert_eq!(cfg.background, Some([0x05, 0x05, 0x05]));
         assert_eq!(cfg.brightness, Some(0.8));
         assert_eq!(cfg.night_dim, Some(0.35));
+        assert_eq!(cfg.night_color, Some([0xff, 0x3b, 0x30]));
         assert_eq!(cfg.night_hours, Some(NightHours::default()));
+        assert_eq!(cfg.ambient, Some(AmbientMode::Stars));
         assert_eq!(cfg.seconds, Some(SecondsStyle::Digits));
+        assert_eq!(cfg.flip_seconds_inline, Some(true));
         assert_eq!(cfg.twelve_hour, Some(true));
         assert_eq!(cfg.date, Some(true));
         assert_eq!(cfg.date_format.as_deref(), Some("%A · %-d %B %Y"));
         assert_eq!(cfg.battery, Some(true));
         assert_eq!(cfg.drift, Some(false));
+        assert_eq!(cfg.drift_amount, Some(0.045));
+        assert_eq!(cfg.scale, Some(1.25));
         assert_eq!(cfg.glow, Some(true));
         assert_eq!(cfg.slant, Some(false));
         assert_eq!(cfg.pulse_colon, Some(false));
@@ -428,9 +518,14 @@ mod tests {
         let example = include_str!("../packaging/config.example.toml");
         let cfg = parse(example).unwrap();
         assert_eq!(cfg.timeout, Some(300));
+        assert_eq!(cfg.theme, None);
         assert_eq!(cfg.color, Some([0xff, 0xb0, 0x00]));
         assert_eq!(cfg.background, Some([0, 0, 0]));
+        assert_eq!(cfg.ambient, Some(AmbientMode::None));
         assert_eq!(cfg.seconds, Some(SecondsStyle::Bar));
+        assert_eq!(cfg.flip_seconds_inline, Some(false));
+        assert_eq!(cfg.drift_amount, Some(0.028));
+        assert_eq!(cfg.scale, Some(1.0));
     }
 
     #[test]
@@ -463,18 +558,24 @@ mod tests {
     fn serializes_and_round_trips_config() {
         let cfg = Config {
             timeout: Some(120),
+            theme: Some(Theme::Airport),
             face: Some(ClockFace::Minimal),
             color: Some([0x12, 0x34, 0x56]),
             background: Some([0x06, 0x0a, 0x14]),
             brightness: Some(0.8),
             night_dim: Some(0.35),
+            night_color: Some([0xff, 0x3b, 0x30]),
             night_hours: Some(NightHours { start_min: 21 * 60, end_min: 6 * 60 + 30 }),
+            ambient: Some(AmbientMode::Stars),
             seconds: Some(SecondsStyle::Digits),
+            flip_seconds_inline: Some(true),
             twelve_hour: Some(true),
             date: Some(true),
             date_format: Some("%A \"quoted\" \\ %-d %B".to_string()),
             battery: Some(true),
             drift: Some(false),
+            drift_amount: Some(0.045),
+            scale: Some(1.2),
             glow: Some(false),
             slant: Some(true),
             pulse_colon: Some(false),

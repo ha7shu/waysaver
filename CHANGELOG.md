@@ -6,19 +6,46 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-25
+
+### Added
+- Built-in theme presets (`--theme` / `theme`): `retro-amber`, `braun`, `airport`,
+  `minimal-ice`, `phosphor`, and `nightstand` (`theme < config < CLI` precedence).
+- Night colour override (`--night-color` / `night_color`) applied during `night_hours`.
+- Subtle OLED-safe twinkling starfield ambient mode (`--ambient stars` / `ambient = "stars"`).
+- Inline seconds card beside minutes in `flip` mode (`--flip-seconds-inline` /
+  `flip_seconds_inline = true`).
+- Configurable OLED drift amplitude (`--drift-amount` / `drift_amount`, `0.0`–`0.10`) and
+  label text scale (`--scale` / `scale`, `0.6`–`1.6`).
+- Session countdown timer mode (`--timer <duration>`, e.g. `25m`, `1h30m`, `05:30`,
+  pulsing `TIMER DONE` at zero).
+- Live `config.toml` reload in `waysaver daemon` using `calloop` (polls mtime every 2 s
+  when `--timeout` is not locked on the CLI).
+- Battery-aware frame pacing in `saver.rs`: drops continuous 30 fps animations to 1 Hz
+  while discharging on battery (keeping 60 fps fade/flip transitions and `TIMER DONE` pulse).
+- Updated `waysaver setup` with a theme preset step, inline flip-seconds choice, ambient
+  starfield toggle, night colour tint toggle, and `"Keep current (...)"` preset rows so
+  custom values advance cleanly on `Enter`.
+
 ### Fixed
 - Attached `wp-fractional-scale-v1` and `wp-viewporter` before the initial surface
   commit in `saver.rs` so compositors can deliver `preferred_scale` with the first
   `configure` event.
 - Prevented `saver.rs` from spinning at 60 fps for fade-in before any surface is configured.
+- Tracked `timer_remaining` in `saver.rs::update_flips` so `flip` countdown timers animate
+  from the previous remaining value instead of wall-clock time.
 - Included `hour_flip` in `waysaver preview --flip-progress` when `minute == 0`.
+- Updated `packaging/install.sh` to always rebuild from source in repo checkouts, overwrite
+  any existing `~/.cargo/bin/waysaver`, warn on other shadowing `PATH` binaries, and note
+  separate Cargo installs during `--uninstall`.
 
 ### Changed
-- Added `FlipCardCache` (6-entry LRU) in `clock.rs`, used by `saver.rs` to avoid
-  re-rasterizing split-flap cards on every 60 fps frame.
+- Upgraded `FlipCardCache` to `RenderCache` in `clock.rs`, caching up to 12 flip cards
+  (zero-clone lookup, reusable scratch buffer) and 2 seven-segment path sizes (avoiding
+  thrashing between main and seconds digits).
+- Replaced `Vec` allocation with scalar accumulation in `battery.rs`.
 - Deduplicated row-shading logic (`shade_rows`), frame setup (`prepare_frame`), and
-  grouped card/hand parameter structs in `clock.rs` (removing `clippy::too_many_arguments`
-  overrides).
+  grouped card/hand parameter structs in `clock.rs`.
 - Added `documentation` metadata and trimmed `Cargo.toml` `exclude` list for clean
   `crates.io` packaging.
 - Removed AUR / `.deb` / `.rpm` packaging from the `README.md` roadmap, beautified and
@@ -130,7 +157,8 @@ All notable changes are documented here. The format follows
 - `systemd` user unit (`packaging/waysaver.service`), GitHub Actions CI workflow, and
   compatibility report issue template.
 
-[Unreleased]: https://github.com/ha7shu/waysaver/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ha7shu/waysaver/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/ha7shu/waysaver/compare/v0.4.0...v1.0.0
 [0.4.0]: https://github.com/ha7shu/waysaver/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ha7shu/waysaver/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ha7shu/waysaver/compare/v0.1.0...v0.2.0

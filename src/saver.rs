@@ -53,7 +53,7 @@ use wayland_protocols::wp::{
 
 use crate::{
     battery,
-    clock::{self, ClockFace, ClockStyle, FlipTransition, RenderState, SecondsStyle},
+    clock::{self, AmbientMode, ClockFace, ClockStyle, FlipTransition, RenderState, SecondsStyle},
 };
 
 /// Ignore input for this long after start-up, so the pointer "entering" the new
@@ -116,7 +116,8 @@ pub fn run(style: ClockStyle) -> Result<()> {
         minute_flip: None,
         second_flip: None,
         battery_cache: None,
-        card_cache: clock::FlipCardCache::default(),
+        discharging: false,
+        card_cache: clock::RenderCache::default(),
         exit: false,
         style,
     };
@@ -238,7 +239,8 @@ struct Saver {
     minute_flip: Option<(u32, Instant)>,
     second_flip: Option<(u32, Instant)>,
     battery_cache: Option<(Instant, Option<String>)>,
-    card_cache: clock::FlipCardCache,
+    discharging: bool,
+    card_cache: clock::RenderCache,
     exit: bool,
     style: ClockStyle,
 }
@@ -264,16 +266,31 @@ impl Saver {
         1.0 - (1.0 - t).powi(3)
     }
 
+    fn current_timer_remaining(&self) -> Option<u64> {
+        self.style.timer_secs.map(|t| t.saturating_sub(self.started.elapsed().as_secs()))
+    }
+
     fn update_flips(&mut self, now: chrono::DateTime<Local>) {
-        let display_hour = if self.style.twelve_hour {
-            match now.hour() % 12 {
-                0 => 12,
-                x => x,
+        let cur = match self.current_timer_remaining() {
+            Some(rem) if rem >= 3600 => {
+                ((rem / 3600).min(99) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
             }
-        } else {
-            now.hour()
+            Some(rem) => {
+                let s = (rem % 60) as u32;
+                ((rem / 60) as u32, s, s)
+            }
+            None => {
+                let display_hour = if self.style.twelve_hour {
+                    match now.hour() % 12 {
+                        0 => 12,
+                        x => x,
+                    }
+                } else {
+                    now.hour()
+                };
+                (display_hour, now.minute(), now.second())
+            }
         };
-        let cur = (display_hour, now.minute(), now.second());
         let ts = Instant::now();
         if let Some((ph, pm, ps)) = self.last_hms {
             if ph != cur.0 {
@@ -311,10 +328,12 @@ impl Saver {
         let mins = self.started.elapsed().as_secs_f32() / 60.0;
         let drift =
             if self.style.drift { ((mins * 0.37).sin(), (mins * 0.23).sin()) } else { (0.0, 0.0) };
+        let timer_remaining = self.current_timer_remaining();
         RenderState {
             fade: self.fade_factor(),
             drift,
             sec_frac: now.second() as f32 + now.nanosecond() as f32 / 1_000_000_000.0,
+            anim_secs: self.started.elapsed().as_secs_f32(),
             hour_flip: (self.style.face == ClockFace::Flip)
                 .then(|| Self::active_flip(self.hour_flip, FLIP_DURATION))
                 .flatten(),
@@ -324,6 +343,7 @@ impl Saver {
             second_flip: (self.style.seconds == SecondsStyle::Flip)
                 .then(|| Self::active_flip(self.second_flip, SEC_FLIP_DURATION))
                 .flatten(),
+            timer_remaining,
         }
     }
 
@@ -335,22 +355,33 @@ impl Saver {
         if high_fps {
             return ANIM_FRAME_INTERVAL;
         }
+        let timer_done = self
+            .style
+            .timer_secs
+            .is_some_and(|t| t.saturating_sub(self.started.elapsed().as_secs()) == 0);
+        if timer_done {
+            return SMOOTH_FRAME_INTERVAL;
+        }
+        // Drop continuous 30 fps animations to 1 Hz while discharging on battery to save power.
+        if self.discharging {
+            return until_next_second();
+        }
         let continuous = self.style.seconds == SecondsStyle::Bar
+            || self.style.ambient == AmbientMode::Stars
             || (self.style.pulse_colon
                 && matches!(self.style.face, ClockFace::SevenSeg | ClockFace::Minimal));
         if continuous { SMOOTH_FRAME_INTERVAL } else { until_next_second() }
     }
 
     fn refresh_battery_cache(&mut self) {
-        if !self.style.show_battery {
-            return;
-        }
         let stale = match &self.battery_cache {
             Some((at, _)) => at.elapsed() >= BATTERY_REFRESH,
             None => true,
         };
         if stale {
-            let label = battery::read().map(|b| b.label());
+            let info = battery::read();
+            self.discharging = info.as_ref().is_some_and(|b| b.discharging);
+            let label = if self.style.show_battery { info.map(|b| b.label()) } else { None };
             self.battery_cache = Some((Instant::now(), label));
         }
     }
@@ -402,7 +433,7 @@ fn draw_surface(
     style: &ClockStyle,
     rs: &RenderState,
     battery: Option<&str>,
-    card_cache: &mut clock::FlipCardCache,
+    card_cache: &mut clock::RenderCache,
 ) {
     if !s.configured || s.width == 0 || s.height == 0 {
         return;

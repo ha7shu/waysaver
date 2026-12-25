@@ -14,6 +14,8 @@ pub struct BatteryInfo {
     pub percent: u8,
     /// Uppercase status label (e.g. `"CHARGING"`, `"FULL"`), omitted when discharging.
     pub status: Option<String>,
+    /// True when the system is running on battery power (not charging / AC / full).
+    pub discharging: bool,
 }
 
 impl BatteryInfo {
@@ -33,8 +35,11 @@ pub fn read() -> Option<BatteryInfo> {
 
 fn read_from(dir: &Path) -> Option<BatteryInfo> {
     let entries = fs::read_dir(dir).ok()?;
-    let mut percents = Vec::new();
+    let mut sum = 0u32;
+    let mut count = 0u32;
     let mut status = None;
+    let mut saw_ac = false;
+    let mut saw_discharging = false;
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -49,25 +54,43 @@ fn read_from(dir: &Path) -> Option<BatteryInfo> {
         else {
             continue;
         };
-        percents.push(cap.min(100));
+        sum += u32::from(cap.min(100));
+        count += 1;
 
         let raw_status = read_trimmed(&path.join("status"));
         if let Some(s) = raw_status {
             match s.as_str() {
-                "Charging" => status = Some("CHARGING".to_string()),
-                "Full" if status.is_none() => status = Some("FULL".to_string()),
-                "Not charging" if status.is_none() => status = Some("AC".to_string()),
+                "Charging" => {
+                    status = Some("CHARGING".to_string());
+                    saw_ac = true;
+                }
+                "Full" => {
+                    if status.is_none() {
+                        status = Some("FULL".to_string());
+                    }
+                    saw_ac = true;
+                }
+                "Not charging" => {
+                    if status.is_none() {
+                        status = Some("AC".to_string());
+                    }
+                    saw_ac = true;
+                }
+                "Discharging" => saw_discharging = true,
                 _ => {}
             }
         }
     }
 
-    if percents.is_empty() {
+    if count == 0 {
         return None;
     }
-    let avg = (percents.iter().map(|&p| u32::from(p)).sum::<u32>() + (percents.len() as u32 / 2))
-        / percents.len() as u32;
-    Some(BatteryInfo { percent: avg.min(100) as u8, status })
+    let avg = (sum + count / 2) / count;
+    Some(BatteryInfo {
+        percent: avg.min(100) as u8,
+        status,
+        discharging: saw_discharging && !saw_ac,
+    })
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -107,6 +130,7 @@ mod tests {
         let info = read_from(&root).unwrap();
         assert_eq!(info.percent, 74);
         assert_eq!(info.label(), "74% · CHARGING");
+        assert!(!info.discharging);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -119,6 +143,7 @@ mod tests {
         let info = read_from(&root).unwrap();
         assert_eq!(info.percent, 70);
         assert_eq!(info.label(), "70%");
+        assert!(info.discharging);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -47,10 +47,10 @@ Wayland has no XScreenSaver-style hook for arbitrary screensavers, so `waysaver`
 
 ## Features
 
-- **Four vector clock faces:** `seven-seg` (soft glow, slant, breathing colon), `minimal` (clean large typography), `analog` (minimal dial with continuous sweep hand), and `flip` (animated split-flap cards with true upper/lower flap folding).
-- **Flexible seconds:** sweeping progress `bar`, numeric `digits`, animated split-flap `flip` card (on any face), or `off`.
+- **Four vector clock faces & 6 theme presets:** `seven-seg` (soft glow, slant, breathing colon), `minimal` (clean large typography), `analog` (minimal dial with continuous sweep hand), and `flip` (animated split-flap cards with true upper/lower flap folding), plus presets (`retro-amber`, `braun`, `airport`, `minimal-ice`, `phosphor`, `nightstand`).
+- **Flexible seconds & countdown timer:** sweeping progress `bar`, numeric `digits`, animated split-flap `flip` card (below or inline beside minutes in `flip` mode), `off`, and session `--timer` countdowns (e.g. `25m`, `1h30m`, `05:30`).
 - **Interactive terminal setup:** `waysaver setup` shows live inline PNG previews (Kitty protocol on Konsole, Kitty, Ghostty, WezTerm) or crisp 2×4 Unicode Braille elsewhere.
-- **OLED-friendly & smooth:** pure black default, 550 ms fade-in, brightness & automatic night-time dimming, continuous gentle drift from center, and smart 60/30/1 Hz frame pacing.
+- **OLED-friendly & battery-aware:** pure black default, 550 ms fade-in, brightness, night-time dimming & red tint, subtle `stars` ambient mode, configurable drift & label scale, live `config.toml` reload in `daemon`, and smart 60/30/1 Hz pacing (continuous animations drop to 1 Hz when discharging on battery).
 - **Zero runtime font deps:** embeds `JetBrains Mono NL Light` (SIL OFL 1.1) with localized dates for 14 languages via `LC_ALL` / `LC_TIME` / `LANG`.
 - **Multi-monitor & HiDPI ready:** per-output overlay surfaces, multi-seat input dismissal, optional `wp-fractional-scale-v1` + `wp-viewporter` support, and a ~2.6 MB stripped release binary.
 
@@ -106,33 +106,42 @@ Settings are stored in `~/.config/waysaver/config.toml` (or `$XDG_CONFIG_HOME/wa
 
 ```toml
 timeout = 300
+# theme = "retro-amber"       # retro-amber, braun, airport, minimal-ice, phosphor, nightstand
 face = "seven-seg"            # seven-seg, minimal, analog, or flip
 color = "amber"               # amber, green, ice, rose, violet, white, or #rrggbb
 background = "#000000"
 brightness = 1.0
 # night_dim = 0.35
+# night_color = "#ff3b30"
 night_hours = "22:00-07:00"
+ambient = "none"              # none or stars
 seconds = "bar"               # bar, digits, flip, or off
+flip_seconds_inline = false   # in flip mode with seconds = "flip", place beside minutes
 twelve_hour = false
 date = true
 date_format = "%A · %-d %B %Y"
 battery = false
 drift = true                  # false keeps the clock fixed at center
+drift_amount = 0.028          # max drift per axis as fraction of screen (0.0–0.10)
+scale = 1.0                   # text scale for date, battery, and AM/PM (0.6–1.6)
 glow = true
 slant = true
 pulse_colon = true
 fade = true
 ```
 
+`waysaver daemon` polls `config.toml` for changes every 2 seconds and reloads `timeout` live without a restart (style updates apply automatically the next time `waysaver show` opens).
+
 ## Usage
 
 ```sh
 waysaver show                                           # try it now; any input closes it
-waysaver show --face flip --seconds flip --color amber
+waysaver show --theme airport                           # flip cards with inline seconds
+waysaver show --timer 25m --face seven-seg              # countdown timer mode
 waysaver daemon --timeout 300                           # start after 5 min idle
 waysaver daemon -t 120 -- --face analog --color violet  # args after `--` pass to `show`
 waysaver preview --out clock.png                        # render PNG, no Wayland needed
-waysaver preview --face flip --seconds flip --flip-progress 0.35 --out mid-flip.png
+waysaver preview --theme airport --flip-progress 0.35 --out mid-flip.png
 ```
 
 <details>
@@ -142,22 +151,29 @@ waysaver preview --face flip --seconds flip --flip-progress 0.35 --out mid-flip.
 
 | Option | Default | Description |
 |---|---|---|
+| `--theme <T>` | none | `retro-amber`, `braun`, `airport`, `minimal-ice`, `phosphor`, or `nightstand` |
 | `--face <F>` | `seven-seg` | `seven-seg`, `minimal`, `analog`, or `flip` |
 | `--color <C>` | `amber` | `amber`, `green`, `ice`, `rose`, `violet`, `white`, or `#rrggbb` |
 | `--background <C>` | `#000000` | Background colour (pure black is best for OLED) |
 | `--brightness <N>` | `1.0` | Overall brightness multiplier (`0.05`–`1.0`) |
 | `--night-dim <N>` | off | Extra brightness multiplier during `--night-hours` |
+| `--night-color <C>` | off | Accent colour override during `--night-hours` (e.g. `#ff3b30`) |
 | `--night-hours <W>` | `22:00-07:00` | Local night window (`HH:MM-HH:MM`) |
+| `--ambient <A>` | `none` | Subtle OLED-safe background effect (`none` or `stars`) |
 | `--seconds <S>` | `bar` | `bar`, `digits`, `flip`, or `off` |
+| `--flip-seconds-inline` | off | In `flip` mode with `--seconds flip`, place seconds beside minutes |
 | `--twelve-hour` | off | 12-hour clock with AM/PM label |
 | `--no-date` | off | Hide the date line |
 | `--date-format <FMT>` | `%A · %-d %B %Y` | `strftime` pattern, displayed in upper case |
 | `--show-battery` | off | Show laptop battery percentage below the date |
 | `--no-drift` | off | Keep the clock fixed at center |
+| `--drift-amount <N>` | `0.028` | Max drift per axis as a fraction of screen dimensions (`0.0`–`0.10`) |
+| `--scale <N>` | `1.0` | Text scale multiplier for date, battery, and AM/PM (`0.6`–`1.6`) |
 | `--no-glow` | off | Disable soft glow (`seven-seg`) |
 | `--no-slant` | off | Draw upright digits (`seven-seg`) |
 | `--steady-colon` | off | Keep the colon lit instead of breathing (`seven-seg`, `minimal`) |
 | `--no-fade` | off | Disable fade-in when `show` opens |
+| `--timer <DUR>` | off | Countdown timer instead of wall clock (`90s`, `25m`, `1h30m`, `05:30`) |
 
 Supported `LC_TIME` locales: `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `no`/`nb`, `fi`, `tr`, `ru`, `uk` (falls back to English otherwise).
 
@@ -189,7 +205,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now waysaver.service
 ```
 
-Restart the service (`systemctl --user restart waysaver.service`) after changing `timeout`.
+`waysaver daemon` automatically reloads `timeout` when `config.toml` changes (style changes apply on the next `waysaver show`). Only run `systemctl --user restart waysaver.service` if you pass `--timeout` explicitly or upgrade the binary.
 
 ## Locking
 

@@ -8,6 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 BIN_DIR="${XDG_BIN_HOME:-${HOME}/.local/bin}"
+CARGO_BIN="${CARGO_HOME:-${HOME}/.cargo}/bin/waysaver"
 CONFIG_ROOT="${XDG_CONFIG_HOME:-${HOME}/.config}"
 CONFIG_FILE="${CONFIG_ROOT}/waysaver/config.toml"
 UNIT_FILE="${CONFIG_ROOT}/systemd/user/waysaver.service"
@@ -45,16 +46,19 @@ uninstall() {
     if [[ -f "${CONFIG_FILE}" ]]; then
         echo "Kept your config at ${CONFIG_FILE}."
     fi
+    if [[ -f "${CARGO_BIN}" && ! "${CARGO_BIN}" -ef "${BIN_PATH}" ]]; then
+        echo "Note: separate Cargo binary still exists at ${CARGO_BIN}."
+    fi
 }
 
 find_binary() {
     if [[ -x "${ROOT_DIR}/waysaver" ]]; then
         echo "${ROOT_DIR}/waysaver"
-    elif [[ -x "${ROOT_DIR}/target/release/waysaver" ]]; then
-        echo "${ROOT_DIR}/target/release/waysaver"
     elif [[ -f "${ROOT_DIR}/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
         echo "Building waysaver (release)..." >&2
         cargo build --release --manifest-path "${ROOT_DIR}/Cargo.toml" >&2
+        echo "${ROOT_DIR}/target/release/waysaver"
+    elif [[ -x "${ROOT_DIR}/target/release/waysaver" ]]; then
         echo "${ROOT_DIR}/target/release/waysaver"
     else
         echo "error: could not find waysaver binary (run from a release tarball or build with cargo)" >&2
@@ -70,6 +74,11 @@ fi
 SRC_BIN="$(find_binary)"
 install -Dm755 "${SRC_BIN}" "${BIN_PATH}"
 echo "Installed binary to ${BIN_PATH}"
+
+if [[ -f "${CARGO_BIN}" && ! "${CARGO_BIN}" -ef "${BIN_PATH}" ]]; then
+    install -Dm755 "${SRC_BIN}" "${CARGO_BIN}"
+    echo "Updated existing binary at ${CARGO_BIN}"
+fi
 
 if [[ "${RUN_SETUP}" -eq 1 && -t 0 && -t 1 ]]; then
     setup_args=()
@@ -128,3 +137,8 @@ case ":${PATH}:" in
         echo "Note: ${BIN_DIR} is not on your PATH. Add it to your shell profile to run 'waysaver' directly."
         ;;
 esac
+
+RESOLVED_BIN="$(command -v waysaver 2>/dev/null || true)"
+if [[ -n "${RESOLVED_BIN}" && ! "${RESOLVED_BIN}" -ef "${BIN_PATH}" && ! "${RESOLVED_BIN}" -ef "${CARGO_BIN}" ]]; then
+    echo "Warning: '${RESOLVED_BIN}' appears before '${BIN_PATH}' on PATH and will run instead." >&2
+fi

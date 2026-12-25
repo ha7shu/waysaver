@@ -4,18 +4,23 @@
 //! the user has been idle for a while, then launches `waysaver show` as a child
 //! process. When the user comes back, the child is terminated.
 //!
-//! We use `get_idle_notification` (rather than the "input idle" variant), so the
-//! compositor respects idle inhibitors: video players, presentations, etc. will
-//! keep the screensaver from appearing.
+//! Uses `calloop` to poll `config.toml` for modification time changes so
+//! `timeout` updates reload live without restarting the daemon (style changes
+//! take effect automatically the next time `waysaver show` opens).
 
 use std::{
-    io,
+    fs, io,
     path::{Path, PathBuf},
     process::{Child, Command},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result};
+use calloop::{
+    EventLoop,
+    timer::{TimeoutAction, Timer},
+};
+use calloop_wayland_source::WaylandSource;
 use wayland_client::{
     Connection, Dispatch, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
@@ -26,14 +31,19 @@ use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notifier_v1::ExtIdleNotifierV1,
 };
 
+use crate::config;
+
+const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Run the daemon forever.
 ///
-/// * `timeout`   – how long the user must be idle before the saver starts.
-/// * `show_args` – extra arguments forwarded to `waysaver show`.
-pub fn run(timeout: Duration, show_args: Vec<String>) -> Result<()> {
+/// * `cli_timeout`     – explicit `--timeout` from CLI (locks timeout when set).
+/// * `initial_timeout` – resolved starting timeout in seconds.
+/// * `show_args`       – extra arguments forwarded to `waysaver show`.
+pub fn run(cli_timeout: Option<u64>, initial_timeout: u64, show_args: Vec<String>) -> Result<()> {
     let conn = Connection::connect_to_env()
         .context("could not connect to a Wayland compositor (is WAYLAND_DISPLAY set?)")?;
-    let (globals, mut queue) = registry_queue_init::<Daemon>(&conn)?;
+    let (globals, queue) = registry_queue_init::<Daemon>(&conn)?;
     let qh = queue.handle();
 
     let notifier: ExtIdleNotifierV1 = globals.bind(&qh, 1..=1, ()).context(
@@ -41,36 +51,107 @@ pub fn run(timeout: Duration, show_args: Vec<String>) -> Result<()> {
     )?;
     let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=1, ()).context("no wl_seat available")?;
 
-    let ms = u32::try_from(timeout.as_millis()).context("timeout too large")?;
-    let _notification = notifier.get_idle_notification(ms, &seat, &qh, ());
+    let ms = u32::try_from(Duration::from_secs(initial_timeout).as_millis())
+        .context("timeout too large")?;
+    let notification = notifier.get_idle_notification(ms, &seat, &qh, ());
+    let config_path = config::default_path();
+    let config_mtime = config_path.as_deref().and_then(file_mtime);
+
+    let mut event_loop: EventLoop<Daemon> = EventLoop::try_new()?;
+    WaylandSource::new(conn, queue)
+        .insert(event_loop.handle())
+        .map_err(|e| anyhow::anyhow!("failed to register wayland source: {e}"))?;
 
     let mut daemon = Daemon {
         child: None,
         exe: std::env::current_exe().context("cannot locate own executable")?,
         show_args,
+        notifier,
+        seat,
+        qh,
+        notification: Some(notification),
+        cli_timeout,
+        timeout_secs: initial_timeout,
+        config_path,
+        config_mtime,
     };
+
+    if cli_timeout.is_none() {
+        event_loop
+            .handle()
+            .insert_source(Timer::from_duration(CONFIG_POLL_INTERVAL), |_, _, daemon| {
+                daemon.reload_config_if_changed();
+                TimeoutAction::ToDuration(CONFIG_POLL_INTERVAL)
+            })
+            .map_err(|e| anyhow::anyhow!("failed to register config reload timer: {e}"))?;
+    }
 
     eprintln!(
         "waysaver: idle daemon running, saver starts after {}s of inactivity",
-        timeout.as_secs()
+        initial_timeout
     );
     loop {
-        queue.blocking_dispatch(&mut daemon)?;
+        event_loop.dispatch(None, &mut daemon)?;
     }
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
 struct Daemon {
     child: Option<Child>,
     exe: PathBuf,
     show_args: Vec<String>,
+    notifier: ExtIdleNotifierV1,
+    seat: wl_seat::WlSeat,
+    qh: QueueHandle<Self>,
+    notification: Option<ExtIdleNotificationV1>,
+    cli_timeout: Option<u64>,
+    timeout_secs: u64,
+    config_path: Option<PathBuf>,
+    config_mtime: Option<SystemTime>,
 }
 
 impl Daemon {
+    fn reload_config_if_changed(&mut self) {
+        if self.cli_timeout.is_some() {
+            return;
+        }
+        let Some(path) = self.config_path.as_deref() else { return };
+        let mtime = file_mtime(path);
+        if mtime == self.config_mtime {
+            return;
+        }
+        self.config_mtime = mtime;
+
+        let cfg = match config::load_from(path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("waysaver: ignoring invalid config update: {e:#}");
+                return;
+            }
+        };
+        let new_timeout = cfg.timeout.unwrap_or(300);
+        if new_timeout == self.timeout_secs {
+            return;
+        }
+        let Ok(ms) = u32::try_from(Duration::from_secs(new_timeout).as_millis()) else {
+            eprintln!("waysaver: ignoring out-of-range timeout {new_timeout}s");
+            return;
+        };
+        if let Some(old) = self.notification.take() {
+            old.destroy();
+        }
+        self.notification = Some(self.notifier.get_idle_notification(ms, &self.seat, &self.qh, ()));
+        self.timeout_secs = new_timeout;
+        eprintln!("waysaver: reloaded config (timeout = {}s)", new_timeout);
+    }
+
     fn start_saver(&mut self) {
-        // If an old child already exited on its own, drop it.
         if let Some(child) = &mut self.child {
             if matches!(child.try_wait(), Ok(None)) {
-                return; // still running
+                return;
             }
             self.child = None;
         }
@@ -82,10 +163,9 @@ impl Daemon {
 
     fn stop_saver(&mut self) {
         if let Some(mut child) = self.child.take() {
-            // Only signal if still running; `try_wait` reaps already-exited children.
             if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill(); // ok if it exited between try_wait and kill
-                let _ = child.wait(); // reap, avoid a zombie
+                let _ = child.kill();
+                let _ = child.wait();
             }
         }
     }
@@ -122,6 +202,9 @@ fn fallback_exe_candidates(exe: &Path) -> Vec<PathBuf> {
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.stop_saver();
+        if let Some(n) = self.notification.take() {
+            n.destroy();
+        }
     }
 }
 
@@ -142,7 +225,6 @@ impl Dispatch<ExtIdleNotificationV1, ()> for Daemon {
     }
 }
 
-// The remaining protocol objects have no events we care about.
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Daemon {
     fn event(
         _: &mut Self,

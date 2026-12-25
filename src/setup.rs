@@ -21,7 +21,7 @@ use tiny_skia::Pixmap;
 
 use crate::{
     battery,
-    clock::{self, ClockFace, ClockStyle, NightHours, SecondsStyle},
+    clock::{self, AmbientMode, ClockFace, ClockStyle, NightHours, SecondsStyle, Theme},
     config::{self, Config},
     locale, saver,
 };
@@ -47,18 +47,24 @@ pub struct SetupOptions {
 #[derive(Clone, Debug, PartialEq)]
 struct WizardState {
     timeout: u64,
+    theme: Option<Theme>,
     face: ClockFace,
     color: [u8; 3],
     background: [u8; 3],
     brightness: f32,
     night_dim: Option<f32>,
+    night_color: Option<[u8; 3]>,
     night_hours: NightHours,
+    ambient: AmbientMode,
     seconds: SecondsStyle,
+    flip_seconds_inline: bool,
     twelve_hour: bool,
     date: bool,
     date_format: String,
     battery: bool,
     drift: bool,
+    drift_amount: f32,
+    scale: f32,
     glow: bool,
     slant: bool,
     pulse_colon: bool,
@@ -67,16 +73,23 @@ struct WizardState {
 
 impl WizardState {
     fn from_config(cfg: &Config) -> Self {
-        let d = ClockStyle::default();
+        let mut d = ClockStyle::default();
+        if let Some(theme) = cfg.theme {
+            theme.apply(&mut d);
+        }
         Self {
             timeout: cfg.timeout.unwrap_or(DEFAULT_TIMEOUT),
+            theme: cfg.theme,
             face: cfg.face.unwrap_or(d.face),
             color: cfg.color.unwrap_or(d.color),
             background: cfg.background.unwrap_or(d.background),
             brightness: cfg.brightness.unwrap_or(d.brightness),
-            night_dim: cfg.night_dim,
+            night_dim: cfg.night_dim.or(d.night_dim),
+            night_color: cfg.night_color.or(d.night_color),
             night_hours: cfg.night_hours.unwrap_or(d.night_hours),
+            ambient: cfg.ambient.unwrap_or(d.ambient),
             seconds: cfg.seconds.unwrap_or(d.seconds),
+            flip_seconds_inline: cfg.flip_seconds_inline.unwrap_or(d.flip_seconds_inline),
             twelve_hour: cfg.twelve_hour.unwrap_or(d.twelve_hour),
             date: cfg.date.unwrap_or(true),
             date_format: cfg
@@ -85,6 +98,8 @@ impl WizardState {
                 .unwrap_or_else(|| clock::DEFAULT_DATE_FORMAT.to_string()),
             battery: cfg.battery.unwrap_or(d.show_battery),
             drift: cfg.drift.unwrap_or(d.drift),
+            drift_amount: cfg.drift_amount.unwrap_or(d.drift_amount),
+            scale: cfg.scale.unwrap_or(d.scale),
             glow: cfg.glow.unwrap_or(d.glow),
             slant: cfg.slant.unwrap_or(d.slant),
             pulse_colon: cfg.pulse_colon.unwrap_or(d.pulse_colon),
@@ -92,21 +107,52 @@ impl WizardState {
         }
     }
 
+    fn with_theme(&self, theme: Option<Theme>) -> Self {
+        let Some(preset) = theme else {
+            return self.clone();
+        };
+        let mut d = ClockStyle::default();
+        preset.apply(&mut d);
+        Self {
+            theme: Some(preset),
+            face: d.face,
+            color: d.color,
+            background: d.background,
+            brightness: d.brightness,
+            night_dim: d.night_dim,
+            night_color: d.night_color,
+            ambient: d.ambient,
+            seconds: d.seconds,
+            flip_seconds_inline: d.flip_seconds_inline,
+            drift: d.drift,
+            glow: d.glow,
+            slant: d.slant,
+            pulse_colon: d.pulse_colon,
+            ..self.clone()
+        }
+    }
+
     fn to_config(&self) -> Config {
         Config {
             timeout: Some(self.timeout),
+            theme: self.theme,
             face: Some(self.face),
             color: Some(self.color),
             background: Some(self.background),
             brightness: Some(self.brightness),
             night_dim: self.night_dim,
+            night_color: self.night_color,
             night_hours: Some(self.night_hours),
+            ambient: Some(self.ambient),
             seconds: Some(self.seconds),
+            flip_seconds_inline: Some(self.flip_seconds_inline),
             twelve_hour: Some(self.twelve_hour),
             date: Some(self.date),
             date_format: Some(self.date_format.clone()),
             battery: Some(self.battery),
             drift: Some(self.drift),
+            drift_amount: Some(self.drift_amount),
+            scale: Some(self.scale),
             glow: Some(self.glow),
             slant: Some(self.slant),
             pulse_colon: Some(self.pulse_colon),
@@ -121,10 +167,15 @@ impl WizardState {
             background: self.background,
             brightness: self.brightness,
             night_dim: self.night_dim,
+            night_color: self.night_color,
             night_hours: self.night_hours,
+            ambient: self.ambient,
             seconds: self.seconds,
+            flip_seconds_inline: self.flip_seconds_inline,
             twelve_hour: self.twelve_hour,
             drift: self.drift,
+            drift_amount: self.drift_amount,
+            scale: self.scale,
             glow: self.glow,
             slant: self.slant,
             pulse_colon: self.pulse_colon,
@@ -132,12 +183,14 @@ impl WizardState {
             show_battery: self.battery,
             date_format: if self.date { Some(self.date_format.clone()) } else { None },
             lang: lang.to_string(),
+            timer_secs: None,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
+    Theme,
     Face,
     Color,
     Background,
@@ -154,6 +207,7 @@ enum Step {
 
 fn active_steps(state: &WizardState) -> Vec<Step> {
     let mut steps = vec![
+        Step::Theme,
         Step::Face,
         Step::Color,
         Step::Background,
@@ -163,7 +217,7 @@ fn active_steps(state: &WizardState) -> Vec<Step> {
         Step::Brightness,
         Step::NightDim,
     ];
-    if state.night_dim.is_some() {
+    if state.night_dim.is_some() || state.night_color.is_some() {
         steps.push(Step::NightHours);
     }
     steps.extend([Step::Effects, Step::Timeout, Step::Review]);
@@ -262,9 +316,13 @@ struct PreviewCacheKey {
     background: [u8; 3],
     brightness_bits: u32,
     night_dim_bits: Option<u32>,
+    night_color: Option<[u8; 3]>,
     night_hours: NightHours,
+    ambient: AmbientMode,
     seconds: SecondsStyle,
+    flip_seconds_inline: bool,
     twelve_hour: bool,
+    scale_bits: u32,
     glow: bool,
     slant: bool,
     pulse_colon: bool,
@@ -289,9 +347,13 @@ impl PreviewCacheKey {
             background: state.background,
             brightness_bits: state.brightness.to_bits(),
             night_dim_bits: state.night_dim.map(f32::to_bits),
+            night_color: state.night_color,
             night_hours: state.night_hours,
+            ambient: state.ambient,
             seconds: state.seconds,
+            flip_seconds_inline: state.flip_seconds_inline,
             twelve_hour: state.twelve_hour,
+            scale_bits: state.scale.to_bits(),
             glow: state.glow,
             slant: state.slant,
             pulse_colon: state.pulse_colon,
@@ -690,13 +752,14 @@ pub fn run(opts: SetupOptions) -> Result<()> {
         notice: None,
     };
 
-    let mut step = Step::Face;
+    let mut step = Step::Theme;
     let saved_state = loop {
         let steps = active_steps(&state);
         let idx = steps.iter().position(|&s| s == step).unwrap_or(0);
         let (num, total) = (idx + 1, steps.len());
 
         let res = match step {
+            Step::Theme => step_theme(&mut ctx, &mut state, num, total)?,
             Step::Face => step_face(&mut ctx, &mut state, num, total)?,
             Step::Color => step_color(&mut ctx, &mut state, num, total)?,
             Step::Background => step_background(&mut ctx, &mut state, num, total)?,
@@ -724,7 +787,7 @@ pub fn run(opts: SetupOptions) -> Result<()> {
             StepResult::Back => {}
             StepResult::Restart => {
                 state = initial_state.clone();
-                step = Step::Face;
+                step = Step::Theme;
                 ctx.notice = Some("Restarted from the beginning.".to_string());
             }
             StepResult::Quit => {
@@ -767,24 +830,30 @@ fn load_initial_config(path: &Path) -> (Config, bool, Option<String>) {
 
 enum PresetOutcome<T> {
     Preset(usize),
+    Keep,
     Custom(T),
     Nav(StepResult),
 }
 
-/// Shared driver for preset lists with a trailing "Custom..." prompt.
+/// Shared driver for preset lists with optional "Keep current" and trailing "Custom..." prompt.
+#[allow(clippy::too_many_arguments)]
 fn run_preset_step<T>(
     ctx: &mut WizardCtx,
     meta: &ScreenMeta<'_>,
     options: &[SelectOption],
     mut cursor: usize,
+    has_keep: bool,
     custom_prompt: &str,
     parse_custom: impl Fn(&str) -> std::result::Result<T, String>,
     preview_fn: impl Fn(usize) -> WizardState,
 ) -> Result<PresetOutcome<T>> {
-    let preset_count = options.len() - 1;
+    let custom_idx = options.len() - 1;
+    let keep_idx = has_keep.then(|| custom_idx - 1);
+    let preset_count = keep_idx.unwrap_or(custom_idx);
     loop {
         match run_select(ctx, meta, options, &mut cursor, &preview_fn)? {
             SelectOutcome::Picked(i) if i < preset_count => return Ok(PresetOutcome::Preset(i)),
+            SelectOutcome::Picked(i) if keep_idx == Some(i) => return Ok(PresetOutcome::Keep),
             SelectOutcome::Picked(_) => {
                 if let Some(val) = prompt_validated(ctx, custom_prompt, &parse_custom)? {
                     return Ok(PresetOutcome::Custom(val));
@@ -794,6 +863,64 @@ fn run_preset_step<T>(
             SelectOutcome::Restart => return Ok(PresetOutcome::Nav(StepResult::Restart)),
             SelectOutcome::Quit => return Ok(PresetOutcome::Nav(StepResult::Quit)),
         }
+    }
+}
+
+fn step_theme(
+    ctx: &mut WizardCtx,
+    state: &mut WizardState,
+    num: usize,
+    total: usize,
+) -> Result<StepResult> {
+    let choices: [Option<Theme>; 7] = [
+        None,
+        Some(Theme::RetroAmber),
+        Some(Theme::Braun),
+        Some(Theme::Airport),
+        Some(Theme::MinimalIce),
+        Some(Theme::Phosphor),
+        Some(Theme::Nightstand),
+    ];
+    let mut cursor = choices.iter().position(|&t| t == state.theme).unwrap_or(0);
+    let options = vec![
+        SelectOption::new("Keep current / custom", "Keep existing look and tweak step by step")
+            .current_if(state.theme.is_none()),
+        SelectOption::new("Retro Amber", "Amber seven-segment digits with glow and seconds bar")
+            .with_swatch([0xff, 0xb0, 0x00])
+            .current_if(state.theme == Some(Theme::RetroAmber)),
+        SelectOption::new("Braun", "Clean white analog dial on deep charcoal")
+            .with_swatch([0xf2, 0xf2, 0xf2])
+            .current_if(state.theme == Some(Theme::Braun)),
+        SelectOption::new("Airport", "Split-flap amber cards with inline seconds beside minutes")
+            .with_swatch([0xff, 0xb0, 0x00])
+            .current_if(state.theme == Some(Theme::Airport)),
+        SelectOption::new("Minimal Ice", "Cool sky-blue minimal typography on pure black")
+            .with_swatch([0x7d, 0xd3, 0xfc])
+            .current_if(state.theme == Some(Theme::MinimalIce)),
+        SelectOption::new("Phosphor", "Terminal green seven-segment digits with seconds readout")
+            .with_swatch([0x39, 0xff, 0x88])
+            .current_if(state.theme == Some(Theme::Phosphor)),
+        SelectOption::new("Nightstand", "Ultra-dim red analog dial with red night tint")
+            .with_swatch([0xff, 0x45, 0x3a])
+            .current_if(state.theme == Some(Theme::Nightstand)),
+    ];
+    let meta = ScreenMeta::new(
+        num,
+        total,
+        "Start from a theme preset?",
+        "Presets seed the steps below — you can still customize every detail.",
+        "theme",
+    );
+    match run_select(ctx, &meta, &options, &mut cursor, |sel| state.with_theme(choices[sel]))? {
+        SelectOutcome::Picked(i) => {
+            if let Some(preset) = choices[i] {
+                *state = state.with_theme(Some(preset));
+            }
+            Ok(StepResult::Next)
+        }
+        SelectOutcome::Back => Ok(StepResult::Back),
+        SelectOutcome::Restart => Ok(StepResult::Restart),
+        SelectOutcome::Quit => Ok(StepResult::Quit),
     }
 }
 
@@ -863,32 +990,43 @@ fn step_color_preset(
             SelectOption::new(name, desc).with_swatch(rgb).current_if(matched == Some(i))
         })
         .collect();
+    let has_keep = matched.is_none();
+    if has_keep {
+        options.push(
+            SelectOption::new(
+                format!("Keep current ({})", clock::format_hex(current)),
+                "Keep the existing custom color",
+            )
+            .with_swatch(current)
+            .current_if(true),
+        );
+    }
     options.push(
-        SelectOption::new(
-            if matched.is_none() {
-                format!("Custom ({})", clock::format_hex(current))
-            } else {
-                "Custom hex color".to_string()
-            },
-            "Enter any #rrggbb value",
-        )
-        .with_swatch(current)
-        .current_if(matched.is_none()),
+        SelectOption::new("Custom hex color", "Enter any #rrggbb value").with_swatch(current),
     );
 
     let meta = ScreenMeta::new(num, total, spec.title, spec.subtitle, spec.preview_label);
     let base = state.clone();
-    match run_preset_step(ctx, &meta, &options, cursor, spec.prompt, clock::parse_color, |sel| {
-        let mut p = base.clone();
-        if sel < spec.presets.len() {
-            if spec.is_bg {
-                p.background = spec.presets[sel].1;
-            } else {
-                p.color = spec.presets[sel].1;
+    match run_preset_step(
+        ctx,
+        &meta,
+        &options,
+        cursor,
+        has_keep,
+        spec.prompt,
+        clock::parse_color,
+        |sel| {
+            let mut p = base.clone();
+            if sel < spec.presets.len() {
+                if spec.is_bg {
+                    p.background = spec.presets[sel].1;
+                } else {
+                    p.color = spec.presets[sel].1;
+                }
             }
-        }
-        p
-    })? {
+            p
+        },
+    )? {
         PresetOutcome::Preset(i) => {
             if spec.is_bg {
                 state.background = spec.presets[i].1;
@@ -897,6 +1035,7 @@ fn step_color_preset(
             }
             Ok(StepResult::Next)
         }
+        PresetOutcome::Keep => Ok(StepResult::Next),
         PresetOutcome::Custom(rgb) => {
             if spec.is_bg {
                 state.background = rgb;
@@ -1004,18 +1143,47 @@ fn step_seconds(
     num: usize,
     total: usize,
 ) -> Result<StepResult> {
-    let choices = [SecondsStyle::Bar, SecondsStyle::Digits, SecondsStyle::Flip, SecondsStyle::Off];
-    let mut cursor = choices.iter().position(|&s| s == state.seconds).unwrap_or(0);
-    let options = vec![
-        SelectOption::new("Progress bar", "Smooth sweeping bar below the clock")
-            .current_if(state.seconds == SecondsStyle::Bar),
-        SelectOption::new("Digits", "Smaller seconds readout under the clock")
-            .current_if(state.seconds == SecondsStyle::Digits),
-        SelectOption::new("Flip card", "Miniature animated split-flap seconds card")
-            .current_if(state.seconds == SecondsStyle::Flip),
-        SelectOption::new("Off", "Show hours and minutes only")
-            .current_if(state.seconds == SecondsStyle::Off),
+    let mut choices = vec![
+        (SecondsStyle::Bar, false, "Progress bar", "Smooth sweeping bar below the clock"),
+        (SecondsStyle::Digits, false, "Digits", "Smaller seconds readout under the clock"),
     ];
+    if state.face == ClockFace::Flip {
+        choices.push((
+            SecondsStyle::Flip,
+            false,
+            "Flip card (below)",
+            "Miniature animated split-flap card under the clock",
+        ));
+        choices.push((
+            SecondsStyle::Flip,
+            true,
+            "Flip card (beside minutes)",
+            "Compact split-flap seconds card aligned right of minutes",
+        ));
+    } else {
+        choices.push((
+            SecondsStyle::Flip,
+            false,
+            "Flip card",
+            "Miniature animated split-flap seconds card",
+        ));
+    }
+    choices.push((SecondsStyle::Off, false, "Off", "Show hours and minutes only"));
+
+    let matched = choices.iter().position(|&(s, inline, _, _)| {
+        s == state.seconds
+            && (s != SecondsStyle::Flip
+                || state.face != ClockFace::Flip
+                || inline == state.flip_seconds_inline)
+    });
+    let mut cursor = matched.unwrap_or(0);
+    let options: Vec<SelectOption> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, _, label, hint))| {
+            SelectOption::new(label, hint).current_if(matched == Some(i))
+        })
+        .collect();
     let meta = ScreenMeta::new(
         num,
         total,
@@ -1023,12 +1191,24 @@ fn step_seconds(
         "The preview is paused at :42 so you can compare each style.",
         "seconds",
     );
-    match run_select(ctx, &meta, &options, &mut cursor, |sel| WizardState {
-        seconds: choices[sel],
-        ..state.clone()
+    match run_select(ctx, &meta, &options, &mut cursor, |sel| {
+        let (seconds, inline, _, _) = choices[sel];
+        WizardState {
+            seconds,
+            flip_seconds_inline: if state.face == ClockFace::Flip {
+                inline
+            } else {
+                state.flip_seconds_inline
+            },
+            ..state.clone()
+        }
     })? {
         SelectOutcome::Picked(i) => {
-            state.seconds = choices[i];
+            let (seconds, inline, _, _) = choices[i];
+            state.seconds = seconds;
+            if state.face == ClockFace::Flip {
+                state.flip_seconds_inline = inline;
+            }
             Ok(StepResult::Next)
         }
         SelectOutcome::Back => Ok(StepResult::Back),
@@ -1066,21 +1246,16 @@ fn step_date(
         .collect();
     options.push(SelectOption::new("Hidden", "Do not show a date line").current_if(!state.date));
     let is_custom = state.date && matched.is_none();
-    options.push(
-        SelectOption::new(
-            if is_custom {
-                format!("Custom ({})", state.date_format)
-            } else {
-                "Custom strftime pattern".to_string()
-            },
-            if is_custom {
-                locale::format_date(&sample, &state.date_format, &ctx.lang)
-            } else {
-                "e.g. %a %d/%m/%Y".to_string()
-            },
-        )
-        .current_if(is_custom),
-    );
+    if is_custom {
+        options.push(
+            SelectOption::new(
+                format!("Keep current ({})", state.date_format),
+                locale::format_date(&sample, &state.date_format, &ctx.lang),
+            )
+            .current_if(true),
+        );
+    }
+    options.push(SelectOption::new("Custom strftime pattern", "e.g. %a %d/%m/%Y"));
 
     let meta = ScreenMeta::new(
         num,
@@ -1095,6 +1270,7 @@ fn step_date(
         &meta,
         &options,
         cursor,
+        is_custom,
         "strftime pattern (Enter to go back): ",
         clock::validate_date_format,
         |sel| {
@@ -1117,6 +1293,7 @@ fn step_date(
             }
             Ok(StepResult::Next)
         }
+        PresetOutcome::Keep => Ok(StepResult::Next),
         PresetOutcome::Custom(fmt) => {
             state.date = true;
             state.date_format = fmt;
@@ -1146,17 +1323,17 @@ fn step_brightness(
         .enumerate()
         .map(|(i, &(label, _, desc))| SelectOption::new(label, desc).current_if(matched == Some(i)))
         .collect();
-    options.push(
-        SelectOption::new(
-            if matched.is_none() {
-                format!("Custom ({:.0}%)", state.brightness * 100.0)
-            } else {
-                "Custom brightness".to_string()
-            },
-            "Any value from 0.05 to 1.0",
-        )
-        .current_if(matched.is_none()),
-    );
+    let has_keep = matched.is_none();
+    if has_keep {
+        options.push(
+            SelectOption::new(
+                format!("Keep current ({:.0}%)", state.brightness * 100.0),
+                "Keep the existing custom brightness",
+            )
+            .current_if(true),
+        );
+    }
+    options.push(SelectOption::new("Custom brightness", "Any value from 0.05 to 1.0"));
 
     let meta = ScreenMeta::new(
         num,
@@ -1171,6 +1348,7 @@ fn step_brightness(
         &meta,
         &options,
         cursor,
+        has_keep,
         "Brightness multiplier 0.05..=1.0 (Enter to go back): ",
         clock::parse_brightness,
         |sel| {
@@ -1185,6 +1363,7 @@ fn step_brightness(
             state.brightness = PRESETS[i].1;
             Ok(StepResult::Next)
         }
+        PresetOutcome::Keep => Ok(StepResult::Next),
         PresetOutcome::Custom(v) => {
             state.brightness = v;
             Ok(StepResult::Next)
@@ -1216,17 +1395,17 @@ fn step_night_dim(
         .enumerate()
         .map(|(i, &(label, _, desc))| SelectOption::new(label, desc).current_if(matched == Some(i)))
         .collect();
-    options.push(
-        SelectOption::new(
-            if matched.is_none() {
-                format!("Custom ({:.0}% at night)", state.night_dim.unwrap_or(0.35) * 100.0)
-            } else {
-                "Custom night multiplier".to_string()
-            },
-            "Any value from 0.05 to 1.0",
-        )
-        .current_if(matched.is_none()),
-    );
+    let has_keep = matched.is_none();
+    if has_keep {
+        options.push(
+            SelectOption::new(
+                format!("Keep current ({:.0}% at night)", state.night_dim.unwrap_or(0.35) * 100.0),
+                "Keep the existing custom night multiplier",
+            )
+            .current_if(true),
+        );
+    }
+    options.push(SelectOption::new("Custom night multiplier", "Any value from 0.05 to 1.0"));
 
     let meta = ScreenMeta::new(
         num,
@@ -1242,6 +1421,7 @@ fn step_night_dim(
         &meta,
         &options,
         cursor,
+        has_keep,
         "Night dimming multiplier 0.05..=1.0 (Enter to go back): ",
         clock::parse_brightness,
         |sel| {
@@ -1256,6 +1436,7 @@ fn step_night_dim(
             state.night_dim = PRESETS[i].1;
             Ok(StepResult::Next)
         }
+        PresetOutcome::Keep => Ok(StepResult::Next),
         PresetOutcome::Custom(v) => {
             state.night_dim = Some(v);
             Ok(StepResult::Next)
@@ -1284,17 +1465,17 @@ fn step_night_hours(
         .enumerate()
         .map(|(i, &(window, desc))| SelectOption::new(window, desc).current_if(matched == Some(i)))
         .collect();
-    options.push(
-        SelectOption::new(
-            if matched.is_none() {
-                format!("Custom ({current})")
-            } else {
-                "Custom window".to_string()
-            },
-            "Local 24-hour range as HH:MM-HH:MM",
-        )
-        .current_if(matched.is_none()),
-    );
+    let has_keep = matched.is_none();
+    if has_keep {
+        options.push(
+            SelectOption::new(
+                format!("Keep current ({current})"),
+                "Keep the existing custom night window",
+            )
+            .current_if(true),
+        );
+    }
+    options.push(SelectOption::new("Custom window", "Local 24-hour range as HH:MM-HH:MM"));
 
     let meta = ScreenMeta::new(
         num,
@@ -1310,6 +1491,7 @@ fn step_night_hours(
         &meta,
         &options,
         cursor,
+        has_keep,
         "Night hours as HH:MM-HH:MM (Enter to go back): ",
         clock::parse_night_hours,
         |sel| {
@@ -1326,6 +1508,7 @@ fn step_night_hours(
             state.night_hours = clock::parse_night_hours(PRESETS[i].0).expect("valid preset");
             Ok(StepResult::Next)
         }
+        PresetOutcome::Keep => Ok(StepResult::Next),
         PresetOutcome::Custom(nh) => {
             state.night_hours = nh;
             Ok(StepResult::Next)
@@ -1339,6 +1522,8 @@ enum EffectKey {
     Glow,
     Slant,
     PulseColon,
+    Stars,
+    NightRed,
     Fade,
     Drift,
     Battery,
@@ -1356,6 +1541,10 @@ fn step_effects(
     }
     if matches!(state.face, ClockFace::SevenSeg | ClockFace::Minimal) {
         keys.push(EffectKey::PulseColon);
+    }
+    keys.push(EffectKey::Stars);
+    if state.night_dim.is_some() || state.night_color.is_some() {
+        keys.push(EffectKey::NightRed);
     }
     keys.extend([EffectKey::Fade, EffectKey::Drift, EffectKey::Battery]);
 
@@ -1380,6 +1569,16 @@ fn step_effects(
                     "Dim the colon on odd seconds (preview shows :43)",
                     state.pulse_colon,
                 ),
+                EffectKey::Stars => (
+                    "Ambient starfield",
+                    "Subtle OLED-safe twinkling stars (nearly all pixels stay off)",
+                    state.ambient == AmbientMode::Stars,
+                ),
+                EffectKey::NightRed => (
+                    "Night colour tint",
+                    "Shift to night red (#ff3b30) during night hours",
+                    state.night_color.is_some(),
+                ),
                 EffectKey::Fade => {
                     ("Smooth fade-in", "Gently fades in when the screensaver opens", state.fade)
                 }
@@ -1392,7 +1591,7 @@ fn step_effects(
             })
             .collect();
 
-        let meta = ScreenMeta::new(
+        let mut meta = ScreenMeta::new(
             num,
             total,
             "Fine-tune visual polish",
@@ -1400,6 +1599,9 @@ fn step_effects(
             "effects",
         )
         .odd_second(matches!(keys[cursor], EffectKey::PulseColon));
+        if matches!(keys[cursor], EffectKey::NightRed) {
+            meta = meta.night();
+        }
 
         render_screen(ctx, &meta, state, |out, accent, color| {
             for (i, &(label, hint, on)) in items.iter().enumerate() {
@@ -1457,6 +1659,17 @@ fn toggle_effect(state: &mut WizardState, key: EffectKey) {
         EffectKey::Glow => state.glow = !state.glow,
         EffectKey::Slant => state.slant = !state.slant,
         EffectKey::PulseColon => state.pulse_colon = !state.pulse_colon,
+        EffectKey::Stars => {
+            state.ambient = if state.ambient == AmbientMode::Stars {
+                AmbientMode::None
+            } else {
+                AmbientMode::Stars
+            };
+        }
+        EffectKey::NightRed => {
+            state.night_color =
+                if state.night_color.is_some() { None } else { Some([0xff, 0x3b, 0x30]) };
+        }
         EffectKey::Fade => state.fade = !state.fade,
         EffectKey::Drift => state.drift = !state.drift,
         EffectKey::Battery => state.battery = !state.battery,
@@ -1484,17 +1697,17 @@ fn step_timeout(
         .enumerate()
         .map(|(i, &(label, _, desc))| SelectOption::new(label, desc).current_if(matched == Some(i)))
         .collect();
-    options.push(
-        SelectOption::new(
-            if matched.is_none() {
-                format!("Custom ({})", format_timeout(state.timeout))
-            } else {
-                "Custom timeout".to_string()
-            },
-            "Enter seconds of inactivity",
-        )
-        .current_if(matched.is_none()),
-    );
+    let has_keep = matched.is_none();
+    if has_keep {
+        options.push(
+            SelectOption::new(
+                format!("Keep current ({})", format_timeout(state.timeout)),
+                "Keep the existing custom timeout",
+            )
+            .current_if(true),
+        );
+    }
+    options.push(SelectOption::new("Custom timeout", "Enter seconds of inactivity"));
 
     let meta = ScreenMeta::new(
         num,
@@ -1509,6 +1722,7 @@ fn step_timeout(
         &meta,
         &options,
         cursor,
+        has_keep,
         "Idle timeout in seconds (Enter to go back): ",
         parse_custom_timeout,
         |_| base.clone(),
@@ -1517,6 +1731,7 @@ fn step_timeout(
             state.timeout = PRESETS[i].1;
             Ok(StepResult::Next)
         }
+        PresetOutcome::Keep => Ok(StepResult::Next),
         PresetOutcome::Custom(secs) => {
             state.timeout = secs;
             Ok(StepResult::Next)
@@ -1931,27 +2146,37 @@ fn render_preview_box(
 ) {
     let color = ctx.color;
     let sec = if meta.preview_odd_second { SAMPLE_SEC_ODD } else { SAMPLE_SEC_EVEN };
-    let when = if meta.preview_night && state.night_dim.is_some() {
+    let when = if meta.preview_night && (state.night_dim.is_some() || state.night_color.is_some()) {
         let start = state.night_hours.start_min;
         sample_datetime((start / 60) as u32, (start % 60) as u32, sec)
     } else {
         sample_datetime(SAMPLE_HOUR, SAMPLE_MIN, sec)
     };
 
-    let face_name = state.face.as_str();
+    let face_name = if state.face == ClockFace::Flip
+        && state.seconds == SecondsStyle::Flip
+        && state.flip_seconds_inline
+    {
+        "flip (inline sec)"
+    } else {
+        state.face.as_str()
+    };
     let dim_note = match (meta.preview_night, state.night_dim) {
         (true, Some(nd)) => format!("night dim {:.0}%", nd * 100.0),
         _ => format!("{:.0}%", state.brightness * 100.0),
     };
+    let ambient_tag = if state.ambient == AmbientMode::Stars { " · stars" } else { "" };
+    let display_color =
+        if meta.preview_night { state.night_color.unwrap_or(state.color) } else { state.color };
     let time_tag = if state.twelve_hour {
         when.format("%-I:%M:%S %p").to_string()
     } else {
         when.format("%H:%M:%S").to_string()
     };
     let title = format!(
-        " {} · {time_tag} · {face_name} · {} · {dim_note} ",
+        " {} · {time_tag} · {face_name} · {} · {dim_note}{ambient_tag} ",
         meta.preview_label,
-        clock::format_color(state.color),
+        clock::format_color(display_color),
     );
 
     let extra_footer = usize::from(state.date) + usize::from(state.battery);
@@ -1987,6 +2212,7 @@ fn render_preview_box(
     let rendered = ctx.preview_cache.get_or_render(key, || {
         let mut preview_style = state.to_style(&lang);
         preview_style.drift = false;
+        preview_style.ambient = AmbientMode::None;
         preview_style.date_format = None;
         preview_style.show_battery = false;
 
@@ -2003,14 +2229,14 @@ fn render_preview_box(
     });
     out.push_str(rendered);
 
-    let label_rgb = blend_rgb(state.background, state.color, effective_mult * 0.72);
+    let label_rgb = blend_rgb(state.background, display_color, effective_mult * 0.72);
     if state.date {
         let date_text = locale::format_date(&when, &state.date_format, &ctx.lang);
         draw_centered_preview_line(out, &date_text, inner_w, label_rgb, color, &bg_code);
     }
     if state.battery {
         let bat_text = ctx.detected_battery.as_deref().unwrap_or(SAMPLE_BATTERY_LABEL);
-        let bat_rgb = blend_rgb(state.background, state.color, effective_mult * 0.55);
+        let bat_rgb = blend_rgb(state.background, display_color, effective_mult * 0.55);
         draw_centered_preview_line(out, bat_text, inner_w, bat_rgb, color, &bg_code);
     }
 
@@ -2337,13 +2563,35 @@ fn parse_custom_timeout(s: &str) -> std::result::Result<u64, String> {
 
 fn build_summary_lines(state: &WizardState, config_path: &Path) -> Vec<String> {
     let face = state.face.as_str();
-    let secs = state.seconds.as_str();
-    let night = match state.night_dim {
-        Some(v) => format!("{:.0}% ({})", v * 100.0, clock::format_night_hours(state.night_hours)),
-        None => "off".to_string(),
+    let secs = if state.face == ClockFace::Flip
+        && state.seconds == SecondsStyle::Flip
+        && state.flip_seconds_inline
+    {
+        "flip (inline)"
+    } else {
+        state.seconds.as_str()
+    };
+    let night = match (state.night_dim, state.night_color) {
+        (Some(v), Some(c)) => format!(
+            "{:.0}% · {} ({})",
+            v * 100.0,
+            clock::format_color(c),
+            clock::format_night_hours(state.night_hours)
+        ),
+        (Some(v), None) => {
+            format!("{:.0}% ({})", v * 100.0, clock::format_night_hours(state.night_hours))
+        }
+        (None, Some(c)) => {
+            format!("{} ({})", clock::format_color(c), clock::format_night_hours(state.night_hours))
+        }
+        (None, None) => "off".to_string(),
     };
     let date = if state.date { state.date_format.as_str() } else { "hidden" };
     let fmt = if state.twelve_hour { "12h" } else { "24h" };
+    let theme_prefix = match state.theme {
+        Some(t) => format!("[{}] ", t.as_str()),
+        None => String::new(),
+    };
     let mut extras = Vec::new();
     if state.face == ClockFace::SevenSeg {
         if state.glow {
@@ -2355,6 +2603,9 @@ fn build_summary_lines(state: &WizardState, config_path: &Path) -> Vec<String> {
     }
     if matches!(state.face, ClockFace::SevenSeg | ClockFace::Minimal) && state.pulse_colon {
         extras.push("pulse");
+    }
+    if state.ambient == AmbientMode::Stars {
+        extras.push("stars");
     }
     if state.fade {
         extras.push("fade");
@@ -2369,11 +2620,11 @@ fn build_summary_lines(state: &WizardState, config_path: &Path) -> Vec<String> {
     vec![
         format!("File       {}", config_path.display()),
         format!(
-            "Look       {face} · {} on {} · {fmt} · seconds: {secs}",
+            "Look       {theme_prefix}{face} · {} on {} · {fmt} · seconds: {secs}",
             clock::format_color(state.color),
             clock::format_hex(state.background),
         ),
-        format!("Dimming    {:.0}% brightness · night dim: {night}", state.brightness * 100.0),
+        format!("Dimming    {:.0}% brightness · night: {night}", state.brightness * 100.0),
         format!("Details    date: {date} · extras: {extras_str}"),
         format!("Timeout    {} ({} s idle)", format_timeout(state.timeout), state.timeout),
     ]
@@ -2422,8 +2673,12 @@ mod tests {
     #[test]
     fn active_steps_includes_night_hours_only_when_enabled() {
         let mut s = WizardState::from_config(&Config::default());
+        assert_eq!(active_steps(&s).first(), Some(&Step::Theme));
         assert!(!active_steps(&s).contains(&Step::NightHours));
         s.night_dim = Some(0.35);
+        assert!(active_steps(&s).contains(&Step::NightHours));
+        s.night_dim = None;
+        s.night_color = Some([0xff, 0x3b, 0x30]);
         assert!(active_steps(&s).contains(&Step::NightHours));
     }
 
@@ -2431,18 +2686,24 @@ mod tests {
     fn wizard_state_round_trips_through_toml() {
         let state = WizardState {
             timeout: 600,
-            face: ClockFace::Minimal,
+            theme: Some(Theme::Airport),
+            face: ClockFace::Flip,
             color: [0x7d, 0xd3, 0xfc],
             background: [0x06, 0x0a, 0x14],
             brightness: 0.8,
             night_dim: Some(0.35),
+            night_color: Some([0xff, 0x3b, 0x30]),
             night_hours: NightHours { start_min: 21 * 60, end_min: 6 * 60 },
-            seconds: SecondsStyle::Digits,
+            ambient: AmbientMode::Stars,
+            seconds: SecondsStyle::Flip,
+            flip_seconds_inline: true,
             twelve_hour: true,
             date: true,
             date_format: "%a · %-d %b".to_string(),
             battery: true,
             drift: false,
+            drift_amount: 0.045,
+            scale: 1.2,
             glow: false,
             slant: false,
             pulse_colon: true,

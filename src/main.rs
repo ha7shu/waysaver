@@ -15,14 +15,14 @@ mod saver;
 mod setup;
 mod text;
 
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 use clap::{Args, Parser, Subcommand};
 use tiny_skia::Pixmap;
 
-use clock::{ClockFace, ClockStyle, NightHours, SecondsStyle};
+use clock::{AmbientMode, ClockFace, ClockStyle, NightHours, SecondsStyle, Theme};
 use config::Config;
 
 #[derive(Parser)]
@@ -86,6 +86,10 @@ enum Command {
 
 #[derive(Args, Clone, Default)]
 struct StyleArgs {
+    /// Built-in theme preset (overridden by explicit config or CLI options).
+    #[arg(long, value_enum)]
+    theme: Option<Theme>,
+
     /// Clock face style.
     #[arg(long, value_enum)]
     face: Option<ClockFace>,
@@ -106,13 +110,25 @@ struct StyleArgs {
     #[arg(long, value_parser = clock::parse_brightness)]
     night_dim: Option<f32>,
 
-    /// Local time window for --night-dim, as HH:MM-HH:MM (default: 22:00-07:00).
+    /// Accent colour override applied during --night-hours (e.g. #ff3b30).
+    #[arg(long, value_parser = clock::parse_color)]
+    night_color: Option<[u8; 3]>,
+
+    /// Local time window for --night-dim / --night-color, as HH:MM-HH:MM.
     #[arg(long, value_parser = clock::parse_night_hours)]
     night_hours: Option<NightHours>,
+
+    /// Subtle OLED-safe background ambient effect.
+    #[arg(long, value_enum)]
+    ambient: Option<AmbientMode>,
 
     /// How to show seconds.
     #[arg(long, value_enum)]
     seconds: Option<SecondsStyle>,
+
+    /// In `flip` mode with `--seconds flip`, place the seconds card beside minutes.
+    #[arg(long)]
+    flip_seconds_inline: bool,
 
     /// Use a 12-hour clock with an AM/PM label.
     #[arg(long)]
@@ -134,6 +150,14 @@ struct StyleArgs {
     #[arg(long)]
     no_drift: bool,
 
+    /// Maximum drift amplitude as a fraction of screen dimensions (0.0 to 0.10).
+    #[arg(long, value_parser = clock::parse_drift_amount)]
+    drift_amount: Option<f32>,
+
+    /// Text size multiplier for date, battery, and AM/PM labels (0.6 to 1.6).
+    #[arg(long, value_parser = clock::parse_scale)]
+    scale: Option<f32>,
+
     /// Turn off the soft glow around the digits (`seven-seg` face).
     #[arg(long)]
     no_glow: bool,
@@ -149,31 +173,45 @@ struct StyleArgs {
     /// Disable the smooth fade-in when `waysaver show` opens.
     #[arg(long)]
     no_fade: bool,
+
+    /// Show a countdown timer instead of the wall clock (e.g. `25m`, `1h30m`, `05:30`).
+    #[arg(long, value_parser = clock::parse_duration)]
+    timer: Option<u64>,
 }
 
 impl StyleArgs {
-    /// Merge CLI overrides on top of `cfg` and built-in defaults.
+    /// Merge `theme < config < CLI` overrides on top of built-in defaults.
     fn resolve(self, cfg: &Config) -> ClockStyle {
-        let defaults = ClockStyle::default();
+        let mut base = ClockStyle::default();
+        if let Some(theme) = self.theme.or(cfg.theme) {
+            theme.apply(&mut base);
+        }
         let show_date = !self.no_date && cfg.date.unwrap_or(true);
-        let fmt = self.date_format.or_else(|| cfg.date_format.clone()).or(defaults.date_format);
+        let fmt = self.date_format.or_else(|| cfg.date_format.clone()).or(base.date_format);
         ClockStyle {
-            face: self.face.or(cfg.face).unwrap_or(defaults.face),
-            color: self.color.or(cfg.color).unwrap_or(defaults.color),
-            background: self.background.or(cfg.background).unwrap_or(defaults.background),
-            brightness: self.brightness.or(cfg.brightness).unwrap_or(defaults.brightness),
-            night_dim: self.night_dim.or(cfg.night_dim).or(defaults.night_dim),
-            night_hours: self.night_hours.or(cfg.night_hours).unwrap_or(defaults.night_hours),
-            seconds: self.seconds.or(cfg.seconds).unwrap_or(defaults.seconds),
-            twelve_hour: self.twelve_hour || cfg.twelve_hour.unwrap_or(defaults.twelve_hour),
-            drift: !self.no_drift && cfg.drift.unwrap_or(defaults.drift),
-            glow: !self.no_glow && cfg.glow.unwrap_or(defaults.glow),
-            slant: !self.no_slant && cfg.slant.unwrap_or(defaults.slant),
-            pulse_colon: !self.steady_colon && cfg.pulse_colon.unwrap_or(defaults.pulse_colon),
-            fade: !self.no_fade && cfg.fade.unwrap_or(defaults.fade),
-            show_battery: self.show_battery || cfg.battery.unwrap_or(defaults.show_battery),
+            face: self.face.or(cfg.face).unwrap_or(base.face),
+            color: self.color.or(cfg.color).unwrap_or(base.color),
+            background: self.background.or(cfg.background).unwrap_or(base.background),
+            brightness: self.brightness.or(cfg.brightness).unwrap_or(base.brightness),
+            night_dim: self.night_dim.or(cfg.night_dim).or(base.night_dim),
+            night_color: self.night_color.or(cfg.night_color).or(base.night_color),
+            night_hours: self.night_hours.or(cfg.night_hours).unwrap_or(base.night_hours),
+            ambient: self.ambient.or(cfg.ambient).unwrap_or(base.ambient),
+            seconds: self.seconds.or(cfg.seconds).unwrap_or(base.seconds),
+            flip_seconds_inline: self.flip_seconds_inline
+                || cfg.flip_seconds_inline.unwrap_or(base.flip_seconds_inline),
+            twelve_hour: self.twelve_hour || cfg.twelve_hour.unwrap_or(base.twelve_hour),
+            drift: !self.no_drift && cfg.drift.unwrap_or(base.drift),
+            drift_amount: self.drift_amount.or(cfg.drift_amount).unwrap_or(base.drift_amount),
+            scale: self.scale.or(cfg.scale).unwrap_or(base.scale),
+            glow: !self.no_glow && cfg.glow.unwrap_or(base.glow),
+            slant: !self.no_slant && cfg.slant.unwrap_or(base.slant),
+            pulse_colon: !self.steady_colon && cfg.pulse_colon.unwrap_or(base.pulse_colon),
+            fade: !self.no_fade && cfg.fade.unwrap_or(base.fade),
+            show_battery: self.show_battery || cfg.battery.unwrap_or(base.show_battery),
             date_format: if show_date { fmt } else { None },
-            lang: defaults.lang,
+            lang: base.lang,
+            timer_secs: self.timer,
         }
     }
 }
@@ -200,7 +238,7 @@ fn main() -> Result<()> {
             let cfg = config::load_default()?;
             validate_show_args(&show_args)?;
             let timeout_secs = timeout.or(cfg.timeout).unwrap_or(300);
-            idle::run(Duration::from_secs(timeout_secs), show_args)
+            idle::run(timeout, timeout_secs, show_args)
         }
         Command::Preview { out, width, height, at, flip_progress, style } => {
             let cfg = config::load_default()?;
