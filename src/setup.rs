@@ -1385,7 +1385,7 @@ fn step_effects(
                 }
                 EffectKey::Drift => (
                     "Slow OLED drift",
-                    "Shifts the clock slightly once a minute to prevent burn-in",
+                    "Gently glides the clock around center to prevent burn-in",
                     state.drift,
                 ),
                 EffectKey::Battery => ("Show laptop battery", battery_hint.as_str(), state.battery),

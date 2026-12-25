@@ -5,28 +5,28 @@
 **A small, native Wayland screensaver and clock, written in Rust.**
 
 [![CI](https://github.com/ha7shu/waysaver/actions/workflows/ci.yml/badge.svg)](https://github.com/ha7shu/waysaver/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/github/v/tag/ha7shu/waysaver?label=version&color=ffb000)](https://github.com/ha7shu/waysaver/tags)
+[![Release](https://img.shields.io/github/v/tag/ha7shu/waysaver?label=release&color=ffb000)](https://github.com/ha7shu/waysaver/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
 [![Wayland](https://img.shields.io/badge/Wayland-layer--shell%20%2B%20ext--idle--notify-555555.svg)](#compatibility)
 
-[Features](#features) · [Compatibility](#compatibility) · [Install](#install) · [Config](#configuration) · [Usage](#usage) · [Locking](#locking) · [Roadmap](#roadmap)
+[Features](#features) · [Install](#install) · [Setup](#configuration) · [Usage](#usage) · [Compatibility](#compatibility) · [Roadmap](#roadmap)
 
 <br>
 
-<img src="docs/screenshots/amber.png" alt="waysaver amber clock" width="100%">
+<img src="docs/screenshots/amber.png" alt="waysaver amber seven-segment clock" width="100%">
 
 <table>
   <tr>
-    <td align="center" width="33%"><img src="docs/screenshots/ice-12h.png" alt="ice, 12-hour"><br><sub><code>ice</code> · 12-hour with AM/PM</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/ice-12h.png" alt="ice, 12-hour clock"><br><sub><code>ice</code> · 12-hour with AM/PM</sub></td>
     <td align="center" width="33%"><img src="docs/screenshots/rose-digits.png" alt="rose, seconds digits"><br><sub><code>rose</code> · seconds digits</sub></td>
-    <td align="center" width="33%"><img src="docs/screenshots/white-minimal.png" alt="white, minimal"><br><sub><code>white</code> · minimal</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/white-minimal.png" alt="white, minimal face"><br><sub><code>white</code> · minimal</sub></td>
   </tr>
 </table>
 <table>
   <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/violet-analog.png" alt="violet, analog"><br><sub><code>violet</code> · analog</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/amber-flip.png" alt="amber, flip"><br><sub><code>amber</code> · flip</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/violet-analog.png" alt="violet, analog dial"><br><sub><code>violet</code> · analog</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/amber-flip.png" alt="amber, split-flap cards"><br><sub><code>amber</code> · flip</sub></td>
   </tr>
 </table>
 
@@ -34,69 +34,43 @@
 
 ---
 
-Wayland has no "run any program as a screensaver" hook like X11's XScreenSaver, so
-`waysaver` builds the pieces itself from standard Wayland protocols:
+Wayland has no XScreenSaver-style hook for arbitrary screensavers, so `waysaver` uses standard Wayland protocols directly:
 
-| Command | Protocol | What it does |
+| Command | Protocol | Purpose |
 |---|---|---|
-| `waysaver show` | `wlr-layer-shell` | Draws a fullscreen clock on the overlay layer of every monitor; exits on any key, click, scroll, mouse movement, or touch. |
-| `waysaver daemon` | `ext-idle-notify-v1` | Waits for the compositor to report idle, then launches `show`; stops it on resume. Respects idle inhibitors (video players, presentations). |
-| `waysaver setup` | none | Interactive configuration wizard (alias: `configure`) with live terminal clock preview, backup & write `config.toml`, and optional `systemd` setup. |
-| `waysaver preview` | none | Renders a single frame to PNG without a compositor — handy for tweaking the look. |
+| `waysaver show` | `wlr-layer-shell` | Fullscreen overlay clock on every monitor; exits on any input. |
+| `waysaver daemon` | `ext-idle-notify-v1` | Launches `show` on idle and closes it on resume (respects video/presentation inhibitors). |
+| `waysaver setup` | — | Interactive wizard (alias: `configure`) with live terminal preview, `.bak` backups, and optional `systemd` setup. |
+| `waysaver preview` | — | Renders a single PNG frame with no compositor required. |
 
-> **Status: early / v0.4.** `waysaver` is a screensaver, **not a screen locker**. It does
-> not replace your desktop's lock screen. See [Locking](#locking).
+> **Note:** `waysaver` is a screensaver, **not a screen locker**. See [Locking](#locking).
 
 ## Features
 
-- **Four vector clock faces:** `seven-seg` (soft glow, slight slant, smoothly pulsing colon), `minimal` (clean large typography), `analog` (minimal watch dial with smooth sweep hand), and `flip` (animated split-flap cards with true upper/lower flap folding), all with optional seconds bar/digits/flip card, date line, and battery status.
-- **No runtime font dependencies:** `JetBrains Mono NL Light` (SIL OFL 1.1) is embedded straight into the binary, with localized weekday/month names (`LC_ALL` / `LC_TIME` / `LANG`).
-- **OLED-friendly:** pure black background, smooth fade-in, brightness & automatic night-time dimming, and slow drift once a minute to help prevent burn-in.
-- **Multi-monitor, multi-seat & HiDPI aware:** opens an overlay on every connected output, handles keyboard, pointer, and touch input across seats, and uses `wp-fractional-scale-v1` + `wp-viewporter` when available for crisp fractional scaling.
-- **Respects idle inhibitors:** uses `ext-idle-notify-v1`'s standard idle notification so videos and presentations keep it away.
-- **Tiny footprint:** ~2.6 MB stripped release binary with thin LTO.
-
-## Compatibility
-
-Requires a compositor implementing both `wlr-layer-shell` and `ext-idle-notify-v1`:
-
-| Compositor | Status |
-|---|---|
-| KDE Plasma 6 (KWin) | **Works** — tested on KDE Plasma 6 (Wayland). |
-| Sway | Tested (headless) during development. |
-| Hyprland, river, niri, labwc | Expected to work (both protocols are supported). |
-| GNOME (Mutter) | **Not supported** — Mutter does not implement `wlr-layer-shell`. |
-
-Tried it on your compositor? Please open an issue so this table can be updated.
+- **Four vector clock faces:** `seven-seg` (soft glow, slant, breathing colon), `minimal` (clean large typography), `analog` (minimal dial with continuous sweep hand), and `flip` (animated split-flap cards with true upper/lower flap folding).
+- **Flexible seconds:** sweeping progress `bar`, numeric `digits`, animated split-flap `flip` card (on any face), or `off`.
+- **Interactive terminal setup:** `waysaver setup` shows live inline PNG previews (Kitty protocol on Konsole, Kitty, Ghostty, WezTerm) or crisp 2×4 Unicode Braille elsewhere.
+- **OLED-friendly & smooth:** pure black default, 550 ms fade-in, brightness & automatic night-time dimming, continuous gentle drift from center, and smart 60/30/1 Hz frame pacing.
+- **Zero runtime font deps:** embeds `JetBrains Mono NL Light` (SIL OFL 1.1) with localized dates for 14 languages via `LC_ALL` / `LC_TIME` / `LANG`.
+- **Multi-monitor & HiDPI ready:** per-output overlay surfaces, multi-seat input dismissal, optional `wp-fractional-scale-v1` + `wp-viewporter` support, and a ~2.6 MB stripped release binary.
 
 ## Install
 
 ### Prebuilt release (no Rust needed)
 
-Download the latest Linux tarball (`x86_64` or `aarch64`) from the
-[Releases page](https://github.com/ha7shu/waysaver/releases), extract it, and run the
-installer:
+Download the Linux tarball (`x86_64` or `aarch64`) from [Releases](https://github.com/ha7shu/waysaver/releases):
 
 ```sh
 tar -xzf waysaver-*-linux-gnu.tar.gz
 cd waysaver-*-linux-gnu
-./packaging/install.sh
+./packaging/install.sh          # installs to ~/.local/bin, launches interactive setup
 ```
 
-This installs the binary to `~/.local/bin/waysaver` and, when run in a terminal,
-launches `waysaver setup` to walk you through configuring `~/.config/waysaver/config.toml`
-and enabling the `systemd` user service. Pass `--no-setup` for a non-interactive install
-(writes the default config and enables the service directly).
-
-To uninstall later (keeping your config file):
-
-```sh
-./packaging/install.sh --uninstall
-```
+Pass `--no-setup` for a non-interactive install (writes the default config and enables `waysaver.service`), or `--uninstall` to remove the binary and service while keeping your config.
 
 ### Build from source
 
-Requires **Rust 1.85+** and `libxkbcommon` development headers:
+Requires **Rust 1.85+** and `libxkbcommon` headers:
 
 ```sh
 # Debian / Ubuntu
@@ -109,14 +83,12 @@ sudo dnf install libxkbcommon-devel pkg-config
 sudo pacman -S libxkbcommon pkgconf
 ```
 
-Then clone and install:
-
 ```sh
 git clone https://github.com/ha7shu/waysaver.git && cd waysaver
-./packaging/install.sh        # builds, installs to ~/.local/bin, sets up config + systemd
+./packaging/install.sh        # builds release, installs to ~/.local/bin, launches setup
 ```
 
-Or install with Cargo alone (without creating the config or systemd service):
+Or install with Cargo alone:
 
 ```sh
 cargo install --path .        # installs to ~/.cargo/bin/waysaver
@@ -124,32 +96,28 @@ cargo install --path .        # installs to ~/.cargo/bin/waysaver
 
 ## Configuration
 
-Run the interactive setup wizard (like `p10k configure`) to pick your clock face,
-colors, date format, dimming, effects, idle timeout, and `systemd` service with a live
-preview right in your terminal:
+Launch the interactive wizard to configure every option visually:
 
 ```sh
-waysaver setup        # alias: waysaver configure
+waysaver setup                # alias: waysaver configure
 ```
 
-`waysaver` reads optional settings from `~/.config/waysaver/config.toml` (or
-`$XDG_CONFIG_HOME/waysaver/config.toml`). CLI flags always override values in the file.
-See [packaging/config.example.toml](packaging/config.example.toml) for every option:
+Settings are stored in `~/.config/waysaver/config.toml` (or `$XDG_CONFIG_HOME/waysaver/config.toml`). CLI flags always override the file. See [config.example.toml](packaging/config.example.toml) for the full annotated template:
 
 ```toml
 timeout = 300
-face = "seven-seg"  # or "minimal", "analog", "flip"
-color = "amber"
+face = "seven-seg"            # seven-seg, minimal, analog, or flip
+color = "amber"               # amber, green, ice, rose, violet, white, or #rrggbb
 background = "#000000"
 brightness = 1.0
 # night_dim = 0.35
 night_hours = "22:00-07:00"
-seconds = "bar"
+seconds = "bar"               # bar, digits, flip, or off
 twelve_hour = false
 date = true
 date_format = "%A · %-d %B %Y"
 battery = false
-drift = true        # set to false to keep the clock strictly centered
+drift = true                  # false keeps the clock fixed at center
 glow = true
 slant = true
 pulse_colon = true
@@ -159,55 +127,60 @@ fade = true
 ## Usage
 
 ```sh
-waysaver show                               # try it now; press any key to quit
-waysaver show --color ice --twelve-hour --seconds digits
-waysaver daemon --timeout 300               # start after 5 minutes idle
-waysaver daemon -t 120 -- --color rose      # options after `--` go to `show`
-waysaver preview --out clock.png            # render a PNG, no Wayland needed
-waysaver preview --at '2026-12-24 21:47:18' --out clock.png
+waysaver show                                           # try it now; any input closes it
+waysaver show --face flip --seconds flip --color amber
+waysaver daemon --timeout 300                           # start after 5 min idle
+waysaver daemon -t 120 -- --face analog --color violet  # args after `--` pass to `show`
+waysaver preview --out clock.png                        # render PNG, no Wayland needed
+waysaver preview --face flip --seconds flip --flip-progress 0.35 --out mid-flip.png
 ```
 
-### Style options (`show`, `preview`, and after `--` in `daemon`)
+<details>
+<summary><strong>All CLI flags</strong></summary>
+
+#### Style options (`show`, `preview`, and after `--` in `daemon`)
 
 | Option | Default | Description |
 |---|---|---|
 | `--face <F>` | `seven-seg` | `seven-seg`, `minimal`, `analog`, or `flip` |
 | `--color <C>` | `amber` | `amber`, `green`, `ice`, `rose`, `violet`, `white`, or `#rrggbb` |
-| `--background <C>` | `#000000` | Background colour (black is best for OLED) |
+| `--background <C>` | `#000000` | Background colour (pure black is best for OLED) |
 | `--brightness <N>` | `1.0` | Overall brightness multiplier (`0.05`–`1.0`) |
 | `--night-dim <N>` | off | Extra brightness multiplier during `--night-hours` |
 | `--night-hours <W>` | `22:00-07:00` | Local night window (`HH:MM-HH:MM`) |
 | `--seconds <S>` | `bar` | `bar`, `digits`, `flip`, or `off` |
-| `--twelve-hour` | off | 12-hour clock with an AM/PM label |
+| `--twelve-hour` | off | 12-hour clock with AM/PM label |
 | `--no-date` | off | Hide the date line |
-| `--date-format <FMT>` | `%A · %-d %B %Y` | `strftime` pattern, shown in upper case |
+| `--date-format <FMT>` | `%A · %-d %B %Y` | `strftime` pattern, displayed in upper case |
 | `--show-battery` | off | Show laptop battery percentage below the date |
-| `--no-drift` | off | Keep the clock fixed instead of drifting |
-| `--no-glow` | off | Turn off the soft glow (`seven-seg`) |
+| `--no-drift` | off | Keep the clock fixed at center |
+| `--no-glow` | off | Disable soft glow (`seven-seg`) |
 | `--no-slant` | off | Draw upright digits (`seven-seg`) |
-| `--steady-colon` | off | Keep the colon lit instead of pulsing |
+| `--steady-colon` | off | Keep the colon lit instead of breathing (`seven-seg`, `minimal`) |
 | `--no-fade` | off | Disable fade-in when `show` opens |
 
-Weekday and month names automatically follow `LC_ALL` / `LC_TIME` / `LANG` for 14 European
-languages (including `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `no`/`nb`,
-`fi`, `tr`, `ru`, `uk`), falling back to English otherwise.
+Supported `LC_TIME` locales: `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `no`/`nb`, `fi`, `tr`, `ru`, `uk` (falls back to English otherwise).
 
-### Other options
+#### Subcommand options
 
 | Command | Option | Default | Description |
 |---|---|---|---|
-| `daemon` | `-t, --timeout <SEC>` | `300` | Seconds of inactivity before starting `show` |
+| `daemon` | `-t, --timeout <SEC>` | `300` | Idle seconds before launching `show` |
 | `preview` | `-o, --out <PATH>` | `preview.png` | Output PNG path |
 | `preview` | `--width <PX>` / `--height <PX>` | `1920` / `1080` | Frame dimensions |
 | `preview` | `--at <DATETIME>` | now | Fixed local time (`YYYY-MM-DD HH:MM:SS`) |
 | `preview` | `--flip-progress <N>` | off | Render a mid-flip animation frame (`0.0`–`1.0`) |
+| `setup` | `--config <PATH>` | XDG default | Target config file path |
+| `setup` | `--no-systemd` | off | Skip `systemd` user unit setup |
+| `setup` | `--no-preview` | off | Skip full-screen `waysaver show` preview option |
 
 Options after `--` in `waysaver daemon` are validated immediately at startup.
 
-### Run at login (systemd user service)
+</details>
 
-`./packaging/install.sh` sets this up automatically. If you installed with `cargo install`
-instead:
+### Run at login (systemd)
+
+`./packaging/install.sh` and `waysaver setup` handle this automatically. If you used `cargo install`:
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -216,35 +189,36 @@ systemctl --user daemon-reload
 systemctl --user enable --now waysaver.service
 ```
 
-Edit `~/.config/waysaver/config.toml` to change the timeout or look (then restart the
-service with `systemctl --user restart waysaver.service` if you changed `timeout`).
+Restart the service (`systemctl --user restart waysaver.service`) after changing `timeout`.
 
 ## Locking
 
-`waysaver` only draws the screensaver. To lock your session too, either set your
-desktop's lock timer *longer* than `--timeout` (e.g. in KDE: System Settings → Screen
-Locking → "Lock screen automatically after"), or trigger `loginctl lock-session` separately.
+`waysaver` only draws the screensaver. To lock your session too, set your desktop's lock timer longer than `--timeout` (e.g. KDE: System Settings → Screen Locking), or trigger `loginctl lock-session` separately.
+
+## Compatibility
+
+Requires both `wlr-layer-shell` and `ext-idle-notify-v1`:
+
+| Compositor | Status |
+|---|---|
+| KDE Plasma 6 (KWin) | **Supported** — tested on KDE Plasma 6 (Wayland). |
+| Sway | Tested (headless) during development. |
+| Hyprland, river, niri, labwc | Expected to work (both protocols are supported). |
+| GNOME (Mutter) | **Unsupported** — Mutter lacks `wlr-layer-shell`. |
 
 ## Roadmap
 
-- [x] Config file (`~/.config/waysaver/config.toml`)
+- [x] Config file (`~/.config/waysaver/config.toml`) and annotated template
 - [x] Automated Linux release tarballs (GitHub Releases) and installer script
-- [x] Localised weekday/month names (`LC_TIME` for common Latin/Cyrillic locales)
-- [x] Minimal text clock face (`--face minimal`)
-- [x] Smooth fade-in and brightness / night-time dimming
-- [x] Optional laptop battery line (`--show-battery`)
+- [x] Localised weekday/month names (`LC_TIME` for 14 languages)
+- [x] Four clock faces (`seven-seg`, `minimal`, `analog`, `flip`) and `flip` seconds card
+- [x] Smooth fade-in, continuous OLED drift, brightness & night-time dimming, battery line
 - [x] Interactive setup wizard (`waysaver setup` / `configure`) with live Kitty PNG & Braille preview
-- [x] More clock faces (`analog`, `flip`)
-- [ ] Verify multi-monitor & fractional scaling on KDE Plasma 6 and other compositors
-- [x] `wp-fractional-scale` + `wp-viewporter` for crisp rendering at fractional scales
-- [ ] Packaging: AUR, `.deb`/`.rpm`, crates.io
-
-## Contributing
-
-Issues and pull requests are welcome — especially reports from other compositors.
+- [x] `wp-fractional-scale-v1` + `wp-viewporter` support
+- [x] Ready for `crates.io` publishing (`Cargo.toml` metadata and trimmed package)
+- [ ] Verify multi-monitor & fractional scaling across KDE Plasma 6 and other compositors
 
 ## License
 
-Code: [MIT](LICENSE) © 2026 Harsh Sharma.
-Bundled font (`JetBrains Mono NL Light`): © 2020 The JetBrains Mono Project Authors, licensed under the
-[SIL Open Font License 1.1](assets/fonts/OFL.txt).
+Code: [MIT](LICENSE) © 2026 Harsh Sharma. Issues and PRs welcome — especially compositor reports.
+Bundled font (`JetBrains Mono NL Light`): © 2020 The JetBrains Mono Project Authors, [SIL Open Font License 1.1](assets/fonts/OFL.txt).

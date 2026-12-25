@@ -210,6 +210,17 @@ fn main() -> Result<()> {
             let bat = resolved.show_battery.then(battery::read).flatten().map(|b| b.label());
             let mut rs = clock::RenderState::steady(when, 1.0);
             if let Some(p) = flip_progress {
+                if chrono::Timelike::minute(&when) == 0 {
+                    let prev_h = if resolved.twelve_hour {
+                        match (chrono::Timelike::hour(&when) + 23) % 12 {
+                            0 => 12,
+                            x => x,
+                        }
+                    } else {
+                        (chrono::Timelike::hour(&when) + 23) % 24
+                    };
+                    rs.hour_flip = Some(clock::FlipTransition { from: prev_h, progress: p });
+                }
                 let prev_m = (chrono::Timelike::minute(&when) + 59) % 60;
                 let prev_s = (chrono::Timelike::second(&when) + 59) % 60;
                 rs.minute_flip = Some(clock::FlipTransition { from: prev_m, progress: p });

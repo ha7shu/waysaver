@@ -116,6 +116,7 @@ pub fn run(style: ClockStyle) -> Result<()> {
         minute_flip: None,
         second_flip: None,
         battery_cache: None,
+        card_cache: clock::FlipCardCache::default(),
         exit: false,
         style,
     };
@@ -237,6 +238,7 @@ struct Saver {
     minute_flip: Option<(u32, Instant)>,
     second_flip: Option<(u32, Instant)>,
     battery_cache: Option<(Instant, Option<String>)>,
+    card_cache: clock::FlipCardCache,
     exit: bool,
     style: ClockStyle,
 }
@@ -326,7 +328,7 @@ impl Saver {
     }
 
     fn next_frame_delay(&self) -> Duration {
-        let high_fps = (self.style.fade && self.fade_factor() < 1.0)
+        let high_fps = (self.style.fade && self.fade_start.is_some() && self.fade_factor() < 1.0)
             || (self.style.face == ClockFace::Flip
                 && (self.hour_flip.is_some() || self.minute_flip.is_some()))
             || (self.style.seconds == SecondsStyle::Flip && self.second_flip.is_some());
@@ -353,33 +355,38 @@ impl Saver {
         }
     }
 
-    fn draw_all(&mut self) {
+    fn prepare_frame(&mut self) -> (chrono::DateTime<Local>, RenderState) {
         let now = Local::now();
         self.update_flips(now);
         let rs = self.render_state(now);
         self.refresh_battery_cache();
+        (now, rs)
+    }
+
+    fn draw_all(&mut self) {
+        if self.surfaces.is_empty() {
+            return;
+        }
+        let (now, rs) = self.prepare_frame();
         let bat = if self.style.show_battery {
             self.battery_cache.as_ref().and_then(|(_, label)| label.as_deref())
         } else {
             None
         };
         for s in &mut self.surfaces {
-            draw_surface(s, &self.shm, now, &self.style, &rs, bat);
+            draw_surface(s, &self.shm, now, &self.style, &rs, bat, &mut self.card_cache);
         }
     }
 
     fn draw_by_surface(&mut self, wl: &wl_surface::WlSurface) {
-        let now = Local::now();
-        self.update_flips(now);
-        let rs = self.render_state(now);
-        self.refresh_battery_cache();
+        let (now, rs) = self.prepare_frame();
         let bat = if self.style.show_battery {
             self.battery_cache.as_ref().and_then(|(_, label)| label.as_deref())
         } else {
             None
         };
         if let Some(s) = self.surfaces.iter_mut().find(|s| s.layer.wl_surface() == wl) {
-            draw_surface(s, &self.shm, now, &self.style, &rs, bat);
+            draw_surface(s, &self.shm, now, &self.style, &rs, bat, &mut self.card_cache);
         }
     }
 
@@ -395,6 +402,7 @@ fn draw_surface(
     style: &ClockStyle,
     rs: &RenderState,
     battery: Option<&str>,
+    card_cache: &mut clock::FlipCardCache,
 ) {
     if !s.configured || s.width == 0 || s.height == 0 {
         return;
@@ -434,7 +442,7 @@ fn draw_surface(
             s.pixmap.insert(pm)
         }
     };
-    clock::render_frame_animated(pixmap, now, style, rs, battery);
+    clock::render_frame_with_cache(pixmap, now, style, rs, battery, card_cache);
 
     copy_rgba_to_argb8888(pixmap.data(), canvas);
 
@@ -486,8 +494,8 @@ impl OutputHandler for Saver {
         layer.set_size(0, 0); // 0,0 = let the compositor size us to the output
         layer.set_exclusive_zone(-1); // cover panels instead of making room for them
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-        layer.commit();
-
+        // Attach fractional-scale & viewport before the initial commit so the compositor
+        // can send `preferred_scale` together with the very first `configure` event.
         let (fractional_scale, viewport) = match (&self.fractional_scale_mgr, &self.viewporter) {
             (Some(mgr), Some(viewporter)) => {
                 let wl = layer.wl_surface();
@@ -497,6 +505,7 @@ impl OutputHandler for Saver {
             }
             _ => (None, None),
         };
+        layer.commit();
 
         self.surfaces.push(Surface {
             layer,

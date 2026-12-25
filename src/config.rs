@@ -130,7 +130,7 @@ date_format = \"{date_format}\"
 # Show laptop battery percentage below the date (ignored on desktops).
 battery = {battery}
 
-# Slowly shift the clock once a minute to help prevent OLED burn-in.
+# Gently glide the clock around center over time to help prevent OLED burn-in.
 drift = {drift}
 
 # Soft glow around lit digits and colon (\"seven-seg\" face).

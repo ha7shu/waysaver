@@ -391,6 +391,42 @@ pub fn render_frame(
     render_frame_animated(pm, now, style, &RenderState::steady(now, fade), battery);
 }
 
+/// Reusable cache of rendered split-flap card faces so 60 fps flip animations
+/// avoid re-rasterizing vector cards on every frame.
+#[derive(Default)]
+pub struct FlipCardCache {
+    entries: Vec<(CardCacheKey, Pixmap)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CardCacheKey {
+    w: u32,
+    h: u32,
+    label: String,
+    fg: [u8; 3],
+    bg: [u8; 3],
+    corner_badge: Option<&'static str>,
+}
+
+impl FlipCardCache {
+    const MAX_ENTRIES: usize = 6;
+
+    fn get_or_render(&mut self, key: CardCacheKey, spec: &CardSpec<'_>) -> Option<&Pixmap> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            // Move hit to the end so eviction drops the least-recently used card.
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+            return self.entries.last().map(|(_, pm)| pm);
+        }
+        let pm = render_card_pixmap(&key, spec)?;
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, pm));
+        self.entries.last().map(|(_, pm)| pm)
+    }
+}
+
 /// Draw one frame of the clock onto `pm` with live animation state.
 pub fn render_frame_animated(
     pm: &mut Pixmap,
@@ -398,6 +434,29 @@ pub fn render_frame_animated(
     style: &ClockStyle,
     state: &RenderState,
     battery: Option<&str>,
+) {
+    render_frame_inner(pm, now, style, state, battery, None);
+}
+
+/// Draw one frame of the clock onto `pm`, reusing `cache` for split-flap cards.
+pub fn render_frame_with_cache(
+    pm: &mut Pixmap,
+    now: DateTime<Local>,
+    style: &ClockStyle,
+    state: &RenderState,
+    battery: Option<&str>,
+    cache: &mut FlipCardCache,
+) {
+    render_frame_inner(pm, now, style, state, battery, Some(cache));
+}
+
+fn render_frame_inner(
+    pm: &mut Pixmap,
+    now: DateTime<Local>,
+    style: &ClockStyle,
+    state: &RenderState,
+    battery: Option<&str>,
+    card_cache: Option<&mut FlipCardCache>,
 ) {
     let bg = style.background;
     pm.fill(Color::from_rgba8(bg[0], bg[1], bg[2], 255));
@@ -430,7 +489,7 @@ pub fn render_frame_animated(
         .filter(|s| !s.trim().is_empty());
     let battery = if style.show_battery { battery.filter(|s| !s.trim().is_empty()) } else { None };
 
-    let frame = FrameData {
+    let mut frame = FrameData {
         w,
         h,
         now,
@@ -444,12 +503,13 @@ pub fn render_frame_animated(
         face: &face,
         style,
         state,
+        card_cache,
     };
     match style.face {
-        ClockFace::SevenSeg => render_seven_seg(pm, &frame),
-        ClockFace::Minimal => render_minimal(pm, &frame),
-        ClockFace::Analog => render_analog(pm, &frame),
-        ClockFace::Flip => render_flip(pm, &frame),
+        ClockFace::SevenSeg => render_seven_seg(pm, &mut frame),
+        ClockFace::Minimal => render_minimal(pm, &mut frame),
+        ClockFace::Analog => render_analog(pm, &mut frame),
+        ClockFace::Flip => render_flip(pm, &mut frame),
     }
 }
 
@@ -467,6 +527,7 @@ struct FrameData<'a> {
     face: &'a Face<'static>,
     style: &'a ClockStyle,
     state: &'a RenderState,
+    card_cache: Option<&'a mut FlipCardCache>,
 }
 
 impl FrameData<'_> {
@@ -579,7 +640,7 @@ fn draw_seconds_bar(
     }
 }
 
-fn render_seven_seg(pm: &mut Pixmap, f: &FrameData<'_>) {
+fn render_seven_seg(pm: &mut Pixmap, f: &mut FrameData<'_>) {
     let style = f.style;
     let skew = if style.slant { SLANT } else { 0.0 };
     let cap = text::cap_ratio(f.face);
@@ -665,16 +726,16 @@ fn render_seven_seg(pm: &mut Pixmap, f: &FrameData<'_>) {
             y += gap_clock;
             draw_flip_card(
                 pm,
-                (cx - sec_flip_w / 2.0, y),
-                (sec_flip_w, sec_flip_h),
-                f.second,
-                true,
-                f.state.second_flip,
-                f.fg,
-                style.background,
-                f.face,
-                cap,
-                None,
+                f,
+                &FlipCardSpec {
+                    origin: (cx - sec_flip_w / 2.0, y),
+                    size: (sec_flip_w, sec_flip_h),
+                    value: f.second,
+                    pad_zero: true,
+                    flip: f.state.second_flip,
+                    cap,
+                    corner_badge: None,
+                },
             );
             y += sec_flip_h;
         }
@@ -684,7 +745,7 @@ fn render_seven_seg(pm: &mut Pixmap, f: &FrameData<'_>) {
     f.draw_labels(pm, cx, y, cap, &fm);
 }
 
-fn render_minimal(pm: &mut Pixmap, f: &FrameData<'_>) {
+fn render_minimal(pm: &mut Pixmap, f: &mut FrameData<'_>) {
     let style = f.style;
     let cap = text::cap_ratio(f.face);
     let tracking = 0.04;
@@ -788,16 +849,16 @@ fn render_minimal(pm: &mut Pixmap, f: &FrameData<'_>) {
             y += gap_clock;
             draw_flip_card(
                 pm,
-                (cx - sec_flip_w / 2.0, y),
-                (sec_flip_w, sec_flip_h),
-                f.second,
-                true,
-                f.state.second_flip,
-                f.fg,
-                style.background,
-                f.face,
-                cap,
-                None,
+                f,
+                &FlipCardSpec {
+                    origin: (cx - sec_flip_w / 2.0, y),
+                    size: (sec_flip_w, sec_flip_h),
+                    value: f.second,
+                    pad_zero: true,
+                    flip: f.state.second_flip,
+                    cap,
+                    corner_badge: None,
+                },
             );
             y += sec_flip_h;
         }
@@ -807,7 +868,7 @@ fn render_minimal(pm: &mut Pixmap, f: &FrameData<'_>) {
     f.draw_labels(pm, cx, y, cap, &fm);
 }
 
-fn render_analog(pm: &mut Pixmap, f: &FrameData<'_>) {
+fn render_analog(pm: &mut Pixmap, f: &mut FrameData<'_>) {
     let style = f.style;
     let cap = text::cap_ratio(f.face);
     let diameter = (f.h * 0.62).min(f.w * 0.64);
@@ -886,16 +947,16 @@ fn render_analog(pm: &mut Pixmap, f: &FrameData<'_>) {
             let sw = sh * 1.18;
             draw_flip_card(
                 pm,
-                (cx - sw / 2.0, cy + r * 0.44 - sh / 2.0),
-                (sw, sh),
-                f.second,
-                true,
-                f.state.second_flip,
-                f.fg,
-                style.background,
-                f.face,
-                cap,
-                None,
+                f,
+                &FlipCardSpec {
+                    origin: (cx - sw / 2.0, cy + r * 0.44 - sh / 2.0),
+                    size: (sw, sh),
+                    value: f.second,
+                    pad_zero: true,
+                    flip: f.state.second_flip,
+                    cap,
+                    corner_badge: None,
+                },
             );
         }
         SecondsStyle::Bar | SecondsStyle::Off => {}
@@ -905,16 +966,49 @@ fn render_analog(pm: &mut Pixmap, f: &FrameData<'_>) {
     let hour_angle = (((f.hour % 12) as f32) + (f.minute as f32 + f.sec_frac / 60.0) / 60.0) / 12.0
         * TAU
         - FRAC_PI_2;
-    draw_hand(pm, (cx, cy), hour_angle, r * 0.50, r * 0.11, (r * 0.050).max(1.5), f.fg, 240);
+    draw_hand(
+        pm,
+        (cx, cy),
+        &HandSpec {
+            angle: hour_angle,
+            length: r * 0.50,
+            tail: r * 0.11,
+            width: (r * 0.050).max(1.5),
+            alpha: 240,
+        },
+        f.fg,
+    );
 
     // Minute hand (continuous sweep across the minute).
     let min_angle = (f.minute as f32 + f.sec_frac / 60.0) / 60.0 * TAU - FRAC_PI_2;
-    draw_hand(pm, (cx, cy), min_angle, r * 0.74, r * 0.13, (r * 0.032).max(1.2), f.fg, 250);
+    draw_hand(
+        pm,
+        (cx, cy),
+        &HandSpec {
+            angle: min_angle,
+            length: r * 0.74,
+            tail: r * 0.13,
+            width: (r * 0.032).max(1.2),
+            alpha: 250,
+        },
+        f.fg,
+    );
 
     // Continuous mechanical sweep second hand when seconds = Bar.
     if style.seconds == SecondsStyle::Bar {
         let sec_angle = (f.sec_frac / 60.0) * TAU - FRAC_PI_2;
-        draw_hand(pm, (cx, cy), sec_angle, r * 0.82, r * 0.22, (r * 0.014).max(1.0), f.fg, 215);
+        draw_hand(
+            pm,
+            (cx, cy),
+            &HandSpec {
+                angle: sec_angle,
+                length: r * 0.82,
+                tail: r * 0.22,
+                width: (r * 0.014).max(1.0),
+                alpha: 215,
+            },
+            f.fg,
+        );
     }
 
     // Mechanical-style center pivot cap.
@@ -935,25 +1029,23 @@ fn render_analog(pm: &mut Pixmap, f: &FrameData<'_>) {
     f.draw_labels(pm, cx, top + diameter, cap, &fm);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_hand(
-    pm: &mut Pixmap,
-    center: (f32, f32),
+struct HandSpec {
     angle: f32,
     length: f32,
     tail: f32,
     width: f32,
-    fg: [u8; 3],
     alpha: u8,
-) {
-    let (sin, cos) = angle.sin_cos();
-    let start = (center.0 - cos * tail, center.1 - sin * tail);
-    let end = (center.0 + cos * length, center.1 + sin * length);
-    let stroke = Stroke { width, line_cap: LineCap::Round, ..Stroke::default() };
-    stroke_line(pm, start, end, &paint_rgba(fg, alpha), &stroke);
 }
 
-fn render_flip(pm: &mut Pixmap, f: &FrameData<'_>) {
+fn draw_hand(pm: &mut Pixmap, center: (f32, f32), spec: &HandSpec, fg: [u8; 3]) {
+    let (sin, cos) = spec.angle.sin_cos();
+    let start = (center.0 - cos * spec.tail, center.1 - sin * spec.tail);
+    let end = (center.0 + cos * spec.length, center.1 + sin * spec.length);
+    let stroke = Stroke { width: spec.width, line_cap: LineCap::Round, ..Stroke::default() };
+    stroke_line(pm, start, end, &paint_rgba(fg, spec.alpha), &stroke);
+}
+
+fn render_flip(pm: &mut Pixmap, f: &mut FrameData<'_>) {
     let style = f.style;
     let cap = text::cap_ratio(f.face);
     let card_ratio = 0.88;
@@ -983,29 +1075,29 @@ fn render_flip(pm: &mut Pixmap, f: &FrameData<'_>) {
 
     draw_flip_card(
         pm,
-        (left, top),
-        (cw, ch),
-        f.hour,
-        !style.twelve_hour,
-        f.state.hour_flip,
-        f.fg,
-        style.background,
-        f.face,
-        cap,
-        ampm,
+        f,
+        &FlipCardSpec {
+            origin: (left, top),
+            size: (cw, ch),
+            value: f.hour,
+            pad_zero: !style.twelve_hour,
+            flip: f.state.hour_flip,
+            cap,
+            corner_badge: ampm,
+        },
     );
     draw_flip_card(
         pm,
-        (left + cw + card_gap, top),
-        (cw, ch),
-        f.minute,
-        true,
-        f.state.minute_flip,
-        f.fg,
-        style.background,
-        f.face,
-        cap,
-        None,
+        f,
+        &FlipCardSpec {
+            origin: (left + cw + card_gap, top),
+            size: (cw, ch),
+            value: f.minute,
+            pad_zero: true,
+            flip: f.state.minute_flip,
+            cap,
+            corner_badge: None,
+        },
     );
 
     let mut y = top + ch;
@@ -1033,16 +1125,16 @@ fn render_flip(pm: &mut Pixmap, f: &FrameData<'_>) {
             y += gap_clock;
             draw_flip_card(
                 pm,
-                (cx - sec_w / 2.0, y),
-                (sec_w, sec_h),
-                f.second,
-                true,
-                f.state.second_flip,
-                f.fg,
-                style.background,
-                f.face,
-                cap,
-                None,
+                f,
+                &FlipCardSpec {
+                    origin: (cx - sec_w / 2.0, y),
+                    size: (sec_w, sec_h),
+                    value: f.second,
+                    pad_zero: true,
+                    flip: f.state.second_flip,
+                    cap,
+                    corner_badge: None,
+                },
             );
             y += sec_h;
         }
@@ -1052,19 +1144,25 @@ fn render_flip(pm: &mut Pixmap, f: &FrameData<'_>) {
     f.draw_labels(pm, cx, y, cap, &fm);
 }
 
+struct CardSpec<'a> {
+    face: &'a Face<'static>,
+    cap: f32,
+}
+
+struct FlipCardSpec {
+    origin: (f32, f32),
+    size: (f32, f32),
+    value: u32,
+    pad_zero: bool,
+    flip: Option<FlipTransition>,
+    cap: f32,
+    corner_badge: Option<&'static str>,
+}
+
 /// Render a single split-flap card into an isolated pixmap so upper/lower halves
 /// can be split cleanly and animated without overlapping rounded-rect artifacts.
-#[allow(clippy::too_many_arguments)]
-fn render_card_pixmap(
-    w: u32,
-    h: u32,
-    label: &str,
-    fg: [u8; 3],
-    bg: [u8; 3],
-    face: &Face<'static>,
-    cap: f32,
-    corner_badge: Option<&str>,
-) -> Option<Pixmap> {
+fn render_card_pixmap(key: &CardCacheKey, spec: &CardSpec<'_>) -> Option<Pixmap> {
+    let (w, h, fg, bg) = (key.w, key.h, key.fg, key.bg);
     let mut card_pm = Pixmap::new(w, h)?;
     let (wf, hf) = (w as f32, h as f32);
     let radius = (hf * 0.085).min(wf * 0.14);
@@ -1088,7 +1186,6 @@ fn render_card_pixmap(
         for x in 0..w as usize {
             let i = row + x * 4;
             if px[i + 3] > 0 {
-                // Preserve anti-aliased edge alpha while tinting RGB to bot_fill.
                 let a = px[i + 3] as f32 / 255.0;
                 px[i] = (bot_fill[0] as f32 * a).round() as u8;
                 px[i + 1] = (bot_fill[1] as f32 * a).round() as u8;
@@ -1100,11 +1197,11 @@ fn render_card_pixmap(
     let border = Stroke { width: (hf * 0.008).max(1.0), ..Stroke::default() };
     card_pm.stroke_path(&card_path, &paint_rgba(fg, 30), &border, Transform::identity(), None);
 
-    if let Some(badge) = corner_badge {
+    if let Some(badge) = key.corner_badge {
         let paint = paint_rgba(fg, 165);
         text::draw(
             &mut card_pm,
-            face,
+            spec.face,
             badge,
             (wf * 0.17, hf * 0.145),
             &TextStyle { size: hf * 0.09, tracking: 0.16, anchor: Anchor::Center, paint: &paint },
@@ -1113,15 +1210,15 @@ fn render_card_pixmap(
 
     let tracking = 0.02;
     // Size against two digits so single-digit 12-hour hours match the minute card's cap height.
-    let ref_w = text::measure(face, "00", 1.0, tracking).max(0.001);
-    let unit_w = text::measure(face, label, 1.0, tracking).max(ref_w);
+    let ref_w = text::measure(spec.face, "00", 1.0, tracking).max(0.001);
+    let unit_w = text::measure(spec.face, &key.label, 1.0, tracking).max(ref_w);
     let font_size = (hf * 0.72).min(wf * 0.84 / unit_w);
-    let baseline = hf / 2.0 + (font_size * cap) / 2.0;
+    let baseline = hf / 2.0 + (font_size * spec.cap) / 2.0;
     let digit_paint = paint_rgba(fg, 245);
     text::draw(
         &mut card_pm,
-        face,
-        label,
+        spec.face,
+        &key.label,
         (wf / 2.0, baseline),
         &TextStyle { size: font_size, tracking, anchor: Anchor::Center, paint: &digit_paint },
     );
@@ -1142,54 +1239,70 @@ fn slice_card_half(src: &Pixmap, y_start: u32, y_end: u32) -> Option<Pixmap> {
     Some(dst)
 }
 
-/// Shade a flap pixmap toward `bg` by `brightness` in `0.0..=1.0` to simulate lighting tilt.
-fn shade_pixmap(pm: &mut Pixmap, bg: [u8; 3], brightness: f32) {
-    let f = brightness.clamp(0.0, 1.0);
-    for px in pm.data_mut().chunks_exact_mut(4) {
-        if px[3] > 0 {
-            let a = px[3] as f32 / 255.0;
-            for c in 0..3 {
-                let unpre = px[c] as f32 / a;
-                let shaded = bg[c] as f32 + (unpre - bg[c] as f32) * f;
-                px[c] = (shaded * a).round().clamp(0.0, 255.0) as u8;
+/// Shade rows `[0..rows]` of a premultiplied pixmap toward `bg` using a per-row brightness factor.
+fn shade_rows(pm: &mut Pixmap, rows: usize, bg: [u8; 3], brightness_at: impl Fn(usize) -> f32) {
+    let w = pm.width() as usize;
+    let limit = rows.min(pm.height() as usize);
+    let data = pm.data_mut();
+    for y in 0..limit {
+        let f = brightness_at(y).clamp(0.0, 1.0);
+        let row = y * w * 4;
+        for x in 0..w {
+            let i = row + x * 4;
+            if data[i + 3] > 0 {
+                let a = data[i + 3] as f32 / 255.0;
+                for c in 0..3 {
+                    let unpre = data[i + c] as f32 / a;
+                    let shaded = bg[c] as f32 + (unpre - bg[c] as f32) * f;
+                    data[i + c] = (shaded * a).round().clamp(0.0, 255.0) as u8;
+                }
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_flip_card(
-    pm: &mut Pixmap,
-    origin: (f32, f32),
-    size: (f32, f32),
-    value: u32,
-    pad_zero: bool,
-    flip: Option<FlipTransition>,
-    fg: [u8; 3],
-    bg: [u8; 3],
-    face: &Face<'static>,
-    cap: f32,
-    corner_badge: Option<&str>,
-) {
-    let (x, y) = origin;
-    let cw = size.0.round().max(4.0) as u32;
-    let ch = size.1.round().max(4.0) as u32;
+fn fetch_card(
+    cache: &mut Option<&mut FlipCardCache>,
+    key: CardCacheKey,
+    spec: &CardSpec<'_>,
+) -> Option<Pixmap> {
+    if let Some(c) = cache.as_deref_mut() {
+        c.get_or_render(key, spec).cloned()
+    } else {
+        render_card_pixmap(&key, spec)
+    }
+}
+
+fn draw_flip_card(pm: &mut Pixmap, f: &mut FrameData<'_>, card: &FlipCardSpec) {
+    let (x, y) = card.origin;
+    let cw = card.size.0.round().max(4.0) as u32;
+    let ch = card.size.1.round().max(4.0) as u32;
     let mid_y = ch / 2;
     let gap = ((ch as f32 * 0.022).round() as u32).max(2);
     let top_end = mid_y.saturating_sub(gap / 2);
     let bot_start = (mid_y + gap.div_ceil(2)).min(ch);
+    let (fg, bg) = (f.fg, f.style.background);
+    let card_spec = CardSpec { face: f.face, cap: card.cap };
 
-    let fmt_val = |v: u32| if pad_zero { format!("{v:02}") } else { format!("{v}") };
-    let to_label = fmt_val(value);
-    let Some(to_pm) = render_card_pixmap(cw, ch, &to_label, fg, bg, face, cap, corner_badge) else {
-        return;
+    let fmt_val = |v: u32| if card.pad_zero { format!("{v:02}") } else { format!("{v}") };
+    let make_key = |v: u32| CardCacheKey {
+        w: cw,
+        h: ch,
+        label: fmt_val(v),
+        fg,
+        bg,
+        corner_badge: card.corner_badge,
     };
 
-    let active_flip = flip.filter(|fl| fl.from != value && fl.progress >= 0.0 && fl.progress < 1.0);
-    let from_pm = active_flip.and_then(|fl| {
-        let from_label = fmt_val(fl.from);
-        render_card_pixmap(cw, ch, &from_label, fg, bg, face, cap, corner_badge)
-    });
+    let to_key = make_key(card.value);
+    let active_flip =
+        card.flip.filter(|fl| fl.from != card.value && fl.progress >= 0.0 && fl.progress < 1.0);
+    let from_key = active_flip.map(|fl| make_key(fl.from));
+
+    let Some(to_pm) = fetch_card(&mut f.card_cache, to_key, &card_spec) else {
+        return;
+    };
+    let from_pm = from_key.and_then(|k| fetch_card(&mut f.card_cache, k, &card_spec));
 
     let blit = tiny_skia::PixmapPaint {
         quality: tiny_skia::FilterQuality::Bilinear,
@@ -1220,26 +1333,11 @@ fn draw_flip_card(
                 )
             };
             if alpha > 0 {
-                let sw = cw as usize;
                 let rows = (shadow_h.round() as usize).min(bot_half.height() as usize);
-                let data = bot_half.data_mut();
                 let strength = alpha as f32 / 255.0;
-                for sy in 0..rows {
-                    let row = sy * sw * 4;
-                    let falloff = 1.0 - (sy as f32 / rows.max(1) as f32);
-                    let f = 1.0 - strength * falloff;
-                    for sx in 0..sw {
-                        let i = row + sx * 4;
-                        if data[i + 3] > 0 {
-                            let a = data[i + 3] as f32 / 255.0;
-                            for c in 0..3 {
-                                let unpre = data[i + c] as f32 / a;
-                                let shaded = bg[c] as f32 + (unpre - bg[c] as f32) * f;
-                                data[i + c] = (shaded * a).round().clamp(0.0, 255.0) as u8;
-                            }
-                        }
-                    }
-                }
+                shade_rows(&mut bot_half, rows, bg, |sy| {
+                    1.0 - strength * (1.0 - sy as f32 / rows.max(1) as f32)
+                });
             }
         }
         pm.draw_pixmap(
@@ -1257,20 +1355,22 @@ fn draw_flip_card(
         let p = fl.progress.clamp(0.0, 1.0);
         let hinge_y = y + mid_y as f32;
         if p < 0.5 {
-            let t = p * 2.0; // 0 -> 1
+            let t = p * 2.0;
             let scale_y = (t * FRAC_PI_2).cos().max(0.02);
             if let Some(mut flap) = slice_card_half(from_pm, 0, top_end) {
-                shade_pixmap(&mut flap, bg, 0.42 + 0.58 * scale_y);
+                let rows = flap.height() as usize;
+                shade_rows(&mut flap, rows, bg, |_| 0.42 + 0.58 * scale_y);
                 let top_y = hinge_y - (gap / 2) as f32 - (top_end as f32 * scale_y);
                 let ts = Transform::from_scale(1.0, scale_y).post_translate(x, top_y);
                 pm.draw_pixmap(0, 0, flap.as_ref(), &blit, ts, None);
             }
         } else {
-            let t = (p - 0.5) * 2.0; // 0 -> 1
+            let t = (p - 0.5) * 2.0;
             let eased = 1.0 - (1.0 - t).powf(2.4);
             let scale_y = eased.max(0.02);
             if let Some(mut flap) = slice_card_half(&to_pm, bot_start, ch) {
-                shade_pixmap(&mut flap, bg, 0.48 + 0.52 * eased);
+                let rows = flap.height() as usize;
+                shade_rows(&mut flap, rows, bg, |_| 0.48 + 0.52 * eased);
                 let bot_y = y + bot_start as f32;
                 let ts = Transform::from_scale(1.0, scale_y).post_translate(x, bot_y);
                 pm.draw_pixmap(0, 0, flap.as_ref(), &blit, ts, None);
@@ -1611,5 +1711,32 @@ mod tests {
             let center_err = ((min_x + max_x) as f32 / 2.0 - 399.5).abs();
             assert!(center_err <= 1.0, "{:?} off-center by {center_err} px", face);
         }
+    }
+
+    #[test]
+    fn flip_card_cache_reuses_entries_and_matches_uncached_output() {
+        let when = parse_local_datetime("2026-12-24 21:47:42").unwrap();
+        let style = ClockStyle {
+            face: ClockFace::Flip,
+            seconds: SecondsStyle::Flip,
+            drift: false,
+            ..ClockStyle::default()
+        };
+        let mut rs = RenderState::steady(when, 1.0);
+        rs.second_flip = Some(FlipTransition { from: 41, progress: 0.35 });
+
+        let mut uncached = Pixmap::new(640, 360).unwrap();
+        let mut cached = Pixmap::new(640, 360).unwrap();
+        let mut cache = FlipCardCache::default();
+
+        render_frame_animated(&mut uncached, when, &style, &rs, None);
+        render_frame_with_cache(&mut cached, when, &style, &rs, None, &mut cache);
+        assert_eq!(cached.data(), uncached.data());
+        assert_eq!(cache.entries.len(), 4); // HH, MM, SS(to), SS(from)
+
+        // Repeated render reuses every cached card without growing the cache.
+        render_frame_with_cache(&mut cached, when, &style, &rs, None, &mut cache);
+        assert_eq!(cache.entries.len(), 4);
+        assert_eq!(cached.data(), uncached.data());
     }
 }

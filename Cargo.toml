@@ -6,8 +6,17 @@ rust-version = "1.85"
 description = "A small, native Wayland screensaver and clock (layer-shell + ext-idle-notify)"
 license = "MIT"
 repository = "https://github.com/ha7shu/waysaver"
+documentation = "https://github.com/ha7shu/waysaver#readme"
 readme = "README.md"
-exclude = ["docs/"]
+exclude = [
+    "docs/",
+    ".github/",
+    ".gitignore",
+    "rustfmt.toml",
+    "CHANGELOG.md",
+    "packaging/install.sh",
+    "packaging/waysaver.service",
+]
 keywords = ["wayland", "screensaver", "clock", "kde", "layer-shell"]
 categories = ["command-line-utilities", "graphics"]
 

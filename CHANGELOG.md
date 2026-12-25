@@ -6,6 +6,25 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Attached `wp-fractional-scale-v1` and `wp-viewporter` before the initial surface
+  commit in `saver.rs` so compositors can deliver `preferred_scale` with the first
+  `configure` event.
+- Prevented `saver.rs` from spinning at 60 fps for fade-in before any surface is configured.
+- Included `hour_flip` in `waysaver preview --flip-progress` when `minute == 0`.
+
+### Changed
+- Added `FlipCardCache` (6-entry LRU) in `clock.rs`, used by `saver.rs` to avoid
+  re-rasterizing split-flap cards on every 60 fps frame.
+- Deduplicated row-shading logic (`shade_rows`), frame setup (`prepare_frame`), and
+  grouped card/hand parameter structs in `clock.rs` (removing `clippy::too_many_arguments`
+  overrides).
+- Added `documentation` metadata and trimmed `Cargo.toml` `exclude` list for clean
+  `crates.io` packaging.
+- Removed AUR / `.deb` / `.rpm` packaging from the `README.md` roadmap, beautified and
+  decluttered `README.md`, and aligned OLED drift descriptions with the continuous drift
+  behavior introduced in `v0.4.0`.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

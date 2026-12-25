@@ -38,7 +38,7 @@ date_format = "%A · %-d %B %Y"
 # Show laptop battery percentage below the date (ignored on desktops).
 battery = false
 
-# Slowly shift the clock once a minute to help prevent OLED burn-in.
+# Gently glide the clock around center over time to help prevent OLED burn-in.
 # Set to false to keep the clock strictly centered.
 drift = true
 
